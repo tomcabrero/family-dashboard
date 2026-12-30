@@ -1,3 +1,4 @@
+import '@fontsource-variable/inter'
 import './style.css'
 import type { CalendarEvent } from './types.ts'
 import { fetchCalendarData, loadCachedCalendarData, REFRESH_INTERVAL_MS } from './api.ts'
@@ -55,6 +56,50 @@ if (!appRoot) {
 
 let idleTimerId: number | null = null
 let lastFetchedAtMs = 0
+let lastRenderedDayKey = toLocalDateKey(state.now)
+let lastModalTriggerSelector: { id: string; start: string } | null = null
+
+function getMinuteKey(date: Date): string {
+  return `${date.getFullYear()}-${date.getMonth()}-${date.getDate()}-${date.getHours()}:${date.getMinutes()}`
+}
+
+let lastMinuteKey = getMinuteKey(state.now)
+
+function computeSyncLabel(): string {
+  if (state.isSyncing) return 'Syncing…'
+  if (state.syncError && state.updatedAt) {
+    return `Offline · ${formatSyncStatus(state.updatedAt, state.now)}`
+  }
+  if (state.syncError) return 'Offline · Tap to retry'
+  return formatSyncStatus(state.updatedAt, state.now)
+}
+
+function openEventModal(ev: CalendarEvent): void {
+  lastModalTriggerSelector = { id: ev.id, start: ev.start }
+  state.selectedEvent = ev
+  scheduleIdleReset()
+  render()
+  appRoot!.querySelector<HTMLButtonElement>('.modal-close-btn')?.focus()
+}
+
+function closeEventModal(): void {
+  const trigger = lastModalTriggerSelector
+  lastModalTriggerSelector = null
+  state.selectedEvent = null
+  scheduleIdleReset()
+  render()
+  if (trigger) {
+    const cards = appRoot!.querySelectorAll<HTMLButtonElement>(
+      '.event-card[data-event-id][data-event-start]',
+    )
+    for (const card of cards) {
+      if (card.dataset.eventId === trigger.id && card.dataset.eventStart === trigger.start) {
+        card.focus()
+        break
+      }
+    }
+  }
+}
 
 function escapeHtml(raw: string): string {
   return raw
@@ -80,6 +125,7 @@ function scheduleIdleReset(): void {
     state.weekOffset = 0
     state.ownerFilterKey = null
     state.selectedEvent = null
+    lastModalTriggerSelector = null
     state.now = new Date()
     render()
   }, IDLE_RESET_MS)
@@ -142,11 +188,7 @@ function renderEventCard(ev: CalendarEvent, day: Date): string {
       </div>
       <div class="event-title-line">
         <span class="event-title">${escapeHtml(ev.title)}</span>
-        ${
-          ev.location
-            ? `<span class="event-location">📍 ${escapeHtml(ev.location)}</span>`
-            : ''
-        }
+        ${ev.location ? `<span class="event-location">📍 ${escapeHtml(ev.location)}</span>` : ''}
       </div>
     </button>
   `
@@ -247,7 +289,7 @@ function renderModal(): string {
 
   return `
     <div class="modal-backdrop" data-action="close-modal">
-      <div class="modal-sheet" role="dialog" aria-modal="true">
+      <div class="modal-sheet" role="dialog" aria-modal="true" aria-labelledby="event-modal-title">
         <div class="modal-accent-bar" style="background: ${theme.accent}"></div>
         <div class="modal-body">
           <div class="modal-header-row">
@@ -263,29 +305,45 @@ function renderModal(): string {
               ✕
             </button>
           </div>
-          <h3 class="modal-title">${escapeHtml(ev.title)}</h3>
-          <div class="modal-detail-list">
-            <div class="modal-detail-item">
-              <span class="modal-detail-icon">🗓️</span>
-              <span>${escapeHtml(whenText)}</span>
+          <div class="modal-scroll-content">
+            <h3 id="event-modal-title" class="modal-title">${escapeHtml(ev.title)}</h3>
+            <div class="modal-detail-list">
+              <div class="modal-detail-item">
+                <span class="modal-detail-icon">🗓️</span>
+                <span>${escapeHtml(whenText)}</span>
+              </div>
+              ${
+                ev.location
+                  ? `<div class="modal-detail-item">
+                      <span class="modal-detail-icon">📍</span>
+                      <span>${escapeHtml(ev.location)}</span>
+                    </div>`
+                  : ''
+              }
             </div>
             ${
-              ev.location
-                ? `<div class="modal-detail-item">
-                    <span class="modal-detail-icon">📍</span>
-                    <span>${escapeHtml(ev.location)}</span>
-                  </div>`
+              ev.description
+                ? `<div class="modal-description">${escapeHtml(ev.description)}</div>`
                 : ''
             }
           </div>
-          ${
-            ev.description
-              ? `<div class="modal-description">${escapeHtml(ev.description)}</div>`
-              : ''
-          }
         </div>
       </div>
     </div>
+  `
+}
+
+function renderColdStartError(errorMessage: string): string {
+  return `
+    <section class="cold-start-error" role="alert">
+      <div class="cold-start-error-icon" aria-hidden="true">📡</div>
+      <h2 class="cold-start-error-title">Unable to load family schedule</h2>
+      <p class="cold-start-error-detail">${escapeHtml(errorMessage)}</p>
+      <p class="cold-start-error-hint">Check your Wi-Fi connection and try again.</p>
+      <button type="button" class="cold-start-retry-btn" data-action="refresh">
+        Tap to Retry
+      </button>
+    </section>
   `
 }
 
@@ -294,19 +352,17 @@ function render(): void {
   const weekDays = getWeekDays(monday)
   const weekEvents = getEventsForWeek(state.events, weekDays)
   const owners = collectOwners(state.events, weekEvents)
-  const { range } = formatWeekRange(weekDays)
+  const { range, subtitle } = formatWeekRange(weekDays)
   const weekEyebrow = formatWeekOffsetLabel(state.weekOffset)
   const clock = formatClock(state.now)
+  const syncText = computeSyncLabel()
+  const isColdStartError =
+    Boolean(state.syncError) &&
+    state.updatedAt === null &&
+    state.events.length === 0 &&
+    !state.isSyncing
 
-  const syncText = state.isSyncing
-    ? 'Syncing…'
-    : state.syncError && state.updatedAt
-      ? `Offline · ${formatSyncStatus(state.updatedAt)}`
-      : state.syncError
-        ? 'Offline · Tap to retry'
-        : formatSyncStatus(state.updatedAt)
-
-  const missingApiConfig = !(import.meta.env.VITE_API_URL as string | undefined)?.trim()
+  lastRenderedDayKey = toLocalDateKey(state.now)
 
   appRoot!.innerHTML = `
     <header class="kiosk-header">
@@ -325,7 +381,7 @@ function render(): void {
               title="Tap to refresh calendar"
             >
               <span class="sync-icon">↻</span>
-              <span>${escapeHtml(syncText)}</span>
+              <span class="sync-label-text">${escapeHtml(syncText)}</span>
             </button>
           </div>
         </div>
@@ -350,7 +406,7 @@ function render(): void {
               </svg>
             </button>
             <div class="week-title-box">
-              <span class="week-eyebrow">${escapeHtml(weekEyebrow)}</span>
+              <span class="week-eyebrow">${escapeHtml(`${weekEyebrow} · ${subtitle}`)}</span>
               <span class="week-range-text">${escapeHtml(range)}</span>
             </div>
             <button
@@ -368,10 +424,11 @@ function render(): void {
       </div>
 
       <div class="owner-bar">
-        <div class="owner-pills" role="tablist" aria-label="Filter by family member">
+        <div class="owner-pills" role="group" aria-label="Filter by family member">
           <button
             type="button"
             class="owner-pill is-all-pill ${state.ownerFilterKey === null ? 'is-active' : ''}"
+            aria-pressed="${state.ownerFilterKey === null ? 'true' : 'false'}"
             data-owner-filter=""
             style="--pill-accent: #1D1A16; --pill-bg: #1D1A16; --pill-ink: #FFFFFF"
           >
@@ -385,6 +442,7 @@ function render(): void {
                 <button
                   type="button"
                   class="owner-pill ${isActive ? 'is-active' : ''}"
+                  aria-pressed="${isActive ? 'true' : 'false'}"
                   data-owner-filter="${escapeHtml(owner.key)}"
                   style="
                     --dot-color: ${owner.theme.accent};
@@ -405,16 +463,12 @@ function render(): void {
       </div>
     </header>
 
-    ${
-      missingApiConfig
-        ? `<div class="status-banner">
-            <span>Set <code>VITE_API_URL</code> in <code>.env.local</code> to connect your Google Family Calendar.</span>
-          </div>`
-        : ''
-    }
-
     <main class="week-stack" id="week-touch-surface">
-      ${weekDays.map((day, idx) => renderDayRow(day, idx)).join('')}
+      ${
+        isColdStartError
+          ? renderColdStartError(state.syncError!)
+          : weekDays.map((day, idx) => renderDayRow(day, idx)).join('')
+      }
     </main>
 
     ${renderDisneyFooter()}
@@ -430,6 +484,16 @@ async function refreshCalendar(): Promise<void> {
   try {
     const fresh = await fetchCalendarData()
     state.events = fresh.events
+    if (state.selectedEvent !== null) {
+      const prev = state.selectedEvent
+      const match =
+        state.events.find((ev) => ev.id === prev.id && ev.start === prev.start) ??
+        state.events.find((ev) => ev.id === prev.id)
+      state.selectedEvent = match ?? null
+      if (state.selectedEvent === null) {
+        lastModalTriggerSelector = null
+      }
+    }
     state.updatedAt = fresh.updatedAt
     state.syncError = null
     lastFetchedAtMs = Date.now()
@@ -453,9 +517,7 @@ appRoot.addEventListener('click', (e) => {
     const action = actionEl.dataset.action
     if (action === 'close-modal') {
       if (target === actionEl || actionEl.classList.contains('modal-close-btn')) {
-        state.selectedEvent = null
-        scheduleIdleReset()
-        render()
+        closeEventModal()
       }
       return
     }
@@ -504,9 +566,7 @@ appRoot.addEventListener('click', (e) => {
     const start = eventCard.dataset.eventStart
     const found = state.events.find((ev) => ev.id === id && ev.start === start)
     if (found) {
-      state.selectedEvent = found
-      scheduleIdleReset()
-      render()
+      openEventModal(found)
     }
   }
 })
@@ -551,32 +611,72 @@ appRoot.addEventListener(
   { passive: true },
 )
 
-// Keyboard support for desktop testing (Left/Right arrows, Escape)
+// Keyboard support for desktop testing (Left/Right arrows, Escape, Tab trap in modal)
 window.addEventListener('keydown', (e) => {
-  if (e.key === 'Escape' && state.selectedEvent) {
-    state.selectedEvent = null
-    scheduleIdleReset()
-    render()
-  } else if (e.key === 'ArrowLeft' && !state.selectedEvent) {
+  if (state.selectedEvent) {
+    if (e.key === 'Escape') {
+      closeEventModal()
+      return
+    }
+    if (e.key === 'Tab') {
+      const modalSheet = appRoot!.querySelector<HTMLElement>('.modal-sheet')
+      if (!modalSheet) return
+      const focusable = Array.from(
+        modalSheet.querySelectorAll<HTMLElement>(
+          'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
+        ),
+      ).filter((el) => el.offsetParent !== null)
+      if (focusable.length === 0) {
+        e.preventDefault()
+        return
+      }
+      const first = focusable[0]
+      const last = focusable[focusable.length - 1]
+      const active = document.activeElement
+      if (e.shiftKey) {
+        if (active === first || !modalSheet.contains(active)) {
+          e.preventDefault()
+          last.focus()
+        }
+      } else if (active === last || !modalSheet.contains(active)) {
+        e.preventDefault()
+        first.focus()
+      }
+    }
+    return
+  }
+
+  if (e.key === 'ArrowLeft') {
     state.weekOffset -= 1
     scheduleIdleReset()
     render()
-  } else if (e.key === 'ArrowRight' && !state.selectedEvent) {
+  } else if (e.key === 'ArrowRight') {
     state.weekOffset += 1
     scheduleIdleReset()
     render()
   }
 })
 
-// Live Clock & Midnight Rollover Check
-let lastMinuteKey = ''
+// Live Clock & Midnight Rollover Check (targeted DOM update avoids wiping #app every minute)
 window.setInterval(() => {
   const now = new Date()
-  const minuteKey = `${now.getFullYear()}-${now.getMonth()}-${now.getDate()}-${now.getHours()}:${now.getMinutes()}`
+  const minuteKey = getMinuteKey(now)
   if (minuteKey !== lastMinuteKey) {
     lastMinuteKey = minuteKey
     state.now = now
-    render()
+    if (toLocalDateKey(now) !== lastRenderedDayKey) {
+      render()
+      return
+    }
+    const clock = formatClock(now)
+    const timeEl = appRoot!.querySelector<HTMLElement>('.clock-time')
+    const meridiemEl = appRoot!.querySelector<HTMLElement>('.clock-meridiem')
+    const dateEl = appRoot!.querySelector<HTMLElement>('.clock-date')
+    const syncLabelEl = appRoot!.querySelector<HTMLElement>('.sync-label-text')
+    if (timeEl) timeEl.textContent = clock.time
+    if (meridiemEl) meridiemEl.textContent = clock.meridiem
+    if (dateEl) dateEl.textContent = clock.dateText
+    if (syncLabelEl) syncLabelEl.textContent = computeSyncLabel()
   }
 }, CLOCK_TICK_MS)
 

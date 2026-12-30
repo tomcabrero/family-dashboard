@@ -102,7 +102,7 @@ export function normalizeOwnerKey(rawOwner: string): string {
 export function getOwnerDisplayName(event: Pick<CalendarEvent, 'owner' | 'scope'>): string {
   const trimmed = (event.owner || '').trim()
   if (!trimmed) {
-    return 'Family'
+    return event.scope === 'individual' ? 'Unassigned' : 'Family'
   }
   if (normalizeOwnerKey(trimmed) === 'family') {
     return 'Family'
@@ -148,6 +148,31 @@ function saveAssignments(assignments: Record<string, number>): void {
 }
 
 const ownerAssignments: Record<string, number> = loadAssignments()
+const overflowAssignments = new Map<string, OwnerColorTheme>()
+
+function createOverflowTheme(key: string): OwnerColorTheme {
+  const usedIds = new Set(Array.from(overflowAssignments.values(), (theme) => theme.id))
+  let hue = Math.round((hashOwnerKey(key) * 137.508) % 360) % 360
+  for (let attempt = 0; attempt < 360 && usedIds.has(`overflow-${hue}`); attempt++) {
+    hue = Math.round((hue + 137.508) % 360) % 360
+  }
+  return {
+    id: `overflow-${hue}`,
+    accent: `hsl(${hue}, 70%, 42%)`,
+    softBg: `hsl(${hue}, 85%, 96%)`,
+    softBorder: `hsl(${hue}, 65%, 83%)`,
+    badgeBg: `hsl(${hue}, 75%, 91%)`,
+    text: `hsl(${hue}, 70%, 26%)`,
+  }
+}
+
+export function resetOwnerColorStateForTests(): void {
+  for (const key of Object.keys(ownerAssignments)) {
+    delete ownerAssignments[key]
+  }
+  Object.assign(ownerAssignments, loadAssignments())
+  overflowAssignments.clear()
+}
 
 export function getColorForOwner(ownerName: string): OwnerColorTheme {
   const key = normalizeOwnerKey(ownerName)
@@ -160,7 +185,18 @@ export function getColorForOwner(ownerName: string): OwnerColorTheme {
     return PERSON_PALETTE[existing]
   }
 
+  const existingOverflow = overflowAssignments.get(key)
+  if (existingOverflow !== undefined) {
+    return existingOverflow
+  }
+
   const usedSlots = new Set(Object.values(ownerAssignments))
+  if (usedSlots.size >= PERSON_PALETTE.length) {
+    const theme = createOverflowTheme(key)
+    overflowAssignments.set(key, theme)
+    return theme
+  }
+
   const startSlot = hashOwnerKey(key) % PERSON_PALETTE.length
   let chosenSlot = startSlot
 

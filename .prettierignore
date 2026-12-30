@@ -1,0 +1,7 @@
+dist
+node_modules
+functions/lib
+functions/node_modules
+.agents
+package-lock.json
+skills-lock.json

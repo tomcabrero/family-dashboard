@@ -1,5 +1,5 @@
 import type { CalendarEvent, DisneylandCountdown } from './types.ts'
-import { normalizeOwnerKey } from './colors.ts'
+import { getOwnerDisplayName, normalizeOwnerKey } from './colors.ts'
 
 const MS_PER_DAY = 24 * 60 * 60 * 1000
 const DATE_ONLY_RE = /^(\d{4})-(\d{2})-(\d{2})$/
@@ -56,6 +56,12 @@ export function toLocalDateKey(date: Date): string {
   return `${y}-${m}-${d}`
 }
 
+function getLateNightCutoff(evStart: Date): Date {
+  const startDay = startOfLocalDay(evStart)
+  const nextDay = addLocalDays(startDay, 1)
+  return new Date(nextDay.getFullYear(), nextDay.getMonth(), nextDay.getDate(), 4, 0, 0, 0)
+}
+
 export function eventOccursOnDay(event: CalendarEvent, day: Date): boolean {
   const dayStart = startOfLocalDay(day)
   const dayEnd = addLocalDays(dayStart, 1)
@@ -66,17 +72,21 @@ export function eventOccursOnDay(event: CalendarEvent, day: Date): boolean {
     return false
   }
   const evEnd = Number.isNaN(rawEnd.getTime()) || rawEnd <= evStart ? evStart : rawEnd
-  const durationMs = evEnd.getTime() - evStart.getTime()
 
-  if (event.allDay || durationMs >= MS_PER_DAY) {
+  if (event.allDay) {
     if (evEnd.getTime() === evStart.getTime()) {
       return evStart >= dayStart && evStart < dayEnd
     }
     return evStart < dayEnd && evEnd > dayStart
   }
 
-  // Single-day timed events (including evening events ending shortly after midnight)
-  return evStart >= dayStart && evStart < dayEnd
+  // Timed events ending at or before 4:00 AM the next morning stay on the start day only
+  const lateNightCutoff = getLateNightCutoff(evStart)
+  if (evEnd.getTime() <= lateNightCutoff.getTime()) {
+    return evStart >= dayStart && evStart < dayEnd
+  }
+
+  return evStart < dayEnd && evEnd > dayStart
 }
 
 export function getEventsForDay(
@@ -85,7 +95,7 @@ export function getEventsForDay(
   ownerFilterKey: string | null = null,
 ): CalendarEvent[] {
   const matching = events.filter((ev) => {
-    if (ownerFilterKey && normalizeOwnerKey(ev.owner || 'Family') !== ownerFilterKey) {
+    if (ownerFilterKey && normalizeOwnerKey(getOwnerDisplayName(ev)) !== ownerFilterKey) {
       return false
     }
     return eventOccursOnDay(ev, day)
@@ -100,8 +110,8 @@ export function getEventsForDay(
     if (aStart !== bStart) {
       return aStart - bStart
     }
-    const aFamily = normalizeOwnerKey(a.owner) === 'family'
-    const bFamily = normalizeOwnerKey(b.owner) === 'family'
+    const aFamily = normalizeOwnerKey(getOwnerDisplayName(a)) === 'family'
+    const bFamily = normalizeOwnerKey(getOwnerDisplayName(b)) === 'family'
     if (aFamily !== bFamily) {
       return aFamily ? -1 : 1
     }
@@ -148,6 +158,21 @@ const TIME_FMT = new Intl.DateTimeFormat('en-US', {
   minute: '2-digit',
   hour12: true,
 })
+const MONTH_DAY_TIME_FMT = new Intl.DateTimeFormat('en-US', {
+  month: 'short',
+  day: 'numeric',
+  hour: 'numeric',
+  minute: '2-digit',
+  hour12: true,
+})
+const MONTH_DAY_YEAR_TIME_FMT = new Intl.DateTimeFormat('en-US', {
+  month: 'short',
+  day: 'numeric',
+  year: 'numeric',
+  hour: 'numeric',
+  minute: '2-digit',
+  hour12: true,
+})
 const MODAL_DATE_FMT = new Intl.DateTimeFormat('en-US', {
   weekday: 'long',
   month: 'long',
@@ -178,8 +203,7 @@ export function formatWeekRange(days: readonly Date[]): { range: string; subtitl
     range = `${firstMonth} ${first.getDate()} – ${lastMonth} ${last.getDate()}`
   }
 
-  const subtitle =
-    firstYear === lastYear ? `${firstYear}` : `${firstYear} – ${lastYear}`
+  const subtitle = firstYear === lastYear ? `${firstYear}` : `${firstYear} – ${lastYear}`
 
   return { range, subtitle }
 }
@@ -206,7 +230,9 @@ export function formatEventTimeLabel(event: CalendarEvent, day?: Date): string {
     const spanDays = Math.round((end.getTime() - start.getTime()) / MS_PER_DAY)
     if (day && spanDays > 1) {
       const dayIndex =
-        Math.round((startOfLocalDay(day).getTime() - startOfLocalDay(start).getTime()) / MS_PER_DAY) + 1
+        Math.round(
+          (startOfLocalDay(day).getTime() - startOfLocalDay(start).getTime()) / MS_PER_DAY,
+        ) + 1
       if (dayIndex >= 1 && dayIndex <= spanDays) {
         return `All day · Day ${dayIndex}/${spanDays}`
       }
@@ -224,6 +250,16 @@ export function formatEventTimeLabel(event: CalendarEvent, day?: Date): string {
   }
 
   const e = compactTime(end)
+  if (day && end.getTime() > getLateNightCutoff(start).getTime()) {
+    if (isSameLocalDay(day, start)) {
+      return `From ${s.text} ${s.meridiem}`.trim()
+    }
+    if (isSameLocalDay(day, end)) {
+      return `Until ${e.text} ${e.meridiem}`.trim()
+    }
+    return 'All day (cont.)'
+  }
+
   if (s.meridiem === e.meridiem) {
     return `${s.text}–${e.text} ${e.meridiem}`.trim()
   }
@@ -250,11 +286,17 @@ export function formatClock(now: Date): { time: string; meridiem: string; dateTe
   }
 }
 
-export function formatSyncStatus(updatedAtIso: string | null): string {
+export function formatSyncStatus(updatedAtIso: string | null, now: Date = new Date()): string {
   if (!updatedAtIso) return 'Not synced yet'
   const parsed = new Date(updatedAtIso)
   if (Number.isNaN(parsed.getTime())) return 'Synced'
-  return `Updated ${TIME_FMT.format(parsed)}`
+  if (isSameLocalDay(parsed, now)) {
+    return `Updated ${TIME_FMT.format(parsed)}`
+  }
+  if (parsed.getFullYear() === now.getFullYear()) {
+    return `Updated ${MONTH_DAY_TIME_FMT.format(parsed)}`
+  }
+  return `Updated ${MONTH_DAY_YEAR_TIME_FMT.format(parsed)}`
 }
 
 /**
@@ -278,7 +320,9 @@ export function getDisneylandCountdown(now: Date): DisneylandCountdown {
 
   // Progress bar over a 90-day excitement window leading up to March 4
   const countdownWindowDays = 90
-  const rawProgress = ((countdownWindowDays - Math.min(calendarDays, countdownWindowDays)) / countdownWindowDays) * 100
+  const rawProgress =
+    ((countdownWindowDays - Math.min(calendarDays, countdownWindowDays)) / countdownWindowDays) *
+    100
   const progressPercent = isTripDay ? 100 : Math.max(8, Math.min(99, Math.round(rawProgress)))
 
   return {

@@ -1,0 +1,220 @@
+import { describe, expect, it } from 'vitest'
+import {
+  eventOccursOnDay,
+  formatEventTimeLabel,
+  formatSyncStatus,
+  formatWeekRange,
+  getDisneylandCountdown,
+  getEventsForDay,
+  getWeekDays,
+  parseEventDate,
+} from '../dateUtils.ts'
+import type { CalendarEvent } from '../types.ts'
+
+function localDay(year: number, month: number, day: number): Date {
+  return new Date(year, month - 1, day, 0, 0, 0, 0)
+}
+
+function localDateTime(year: number, month: number, day: number, hour: number, minute = 0): Date {
+  return new Date(year, month - 1, day, hour, minute, 0, 0)
+}
+
+function localIso(year: number, month: number, day: number, hour: number, minute = 0): string {
+  return localDateTime(year, month, day, hour, minute).toISOString()
+}
+
+function makeEvent(overrides: Partial<CalendarEvent> = {}): CalendarEvent {
+  return {
+    id: 'evt-1',
+    title: 'Sample Event',
+    start: '2026-12-29',
+    end: '2026-12-30',
+    allDay: true,
+    location: '',
+    description: '',
+    scope: 'family',
+    owner: 'Family',
+    ...overrides,
+  }
+}
+
+describe('parseEventDate', () => {
+  it('parses YYYY-MM-DD as local midnight', () => {
+    const parsed = parseEventDate('2026-12-29')
+    expect(parsed.getFullYear()).toBe(2026)
+    expect(parsed.getMonth()).toBe(11)
+    expect(parsed.getDate()).toBe(29)
+    expect(parsed.getHours()).toBe(0)
+    expect(parsed.getMinutes()).toBe(0)
+  })
+
+  it('parses UTC-offset ISO strings accurately', () => {
+    const parsed = parseEventDate('2026-12-30T01:30:00Z')
+    expect(parsed.getTime()).toBe(Date.UTC(2026, 11, 30, 1, 30, 0))
+  })
+})
+
+describe('eventOccursOnDay & formatEventTimeLabel', () => {
+  it('treats all-day end date as exclusive midnight', () => {
+    const single = makeEvent({ allDay: true, start: '2026-12-29', end: '2026-12-30' })
+    expect(eventOccursOnDay(single, localDay(2026, 12, 28))).toBe(false)
+    expect(eventOccursOnDay(single, localDay(2026, 12, 29))).toBe(true)
+    expect(eventOccursOnDay(single, localDay(2026, 12, 30))).toBe(false)
+    expect(formatEventTimeLabel(single, localDay(2026, 12, 29))).toBe('All day')
+  })
+
+  it('formats multi-day all-day events with Day X/Y labels', () => {
+    const multi = makeEvent({ allDay: true, start: '2026-12-29', end: '2027-01-01' })
+    expect(eventOccursOnDay(multi, localDay(2026, 12, 29))).toBe(true)
+    expect(eventOccursOnDay(multi, localDay(2026, 12, 30))).toBe(true)
+    expect(eventOccursOnDay(multi, localDay(2026, 12, 31))).toBe(true)
+    expect(eventOccursOnDay(multi, localDay(2027, 1, 1))).toBe(false)
+
+    expect(formatEventTimeLabel(multi, localDay(2026, 12, 29))).toBe('All day · Day 1/3')
+    expect(formatEventTimeLabel(multi, localDay(2026, 12, 30))).toBe('All day · Day 2/3')
+    expect(formatEventTimeLabel(multi, localDay(2026, 12, 31))).toBe('All day · Day 3/3')
+    expect(formatEventTimeLabel(multi)).toBe('All day')
+  })
+
+  it('keeps timed events ending before 4:00 AM next day on start day only', () => {
+    const lateNight = makeEvent({
+      allDay: false,
+      start: localIso(2026, 12, 29, 22, 0),
+      end: localIso(2026, 12, 30, 2, 0),
+    })
+
+    expect(eventOccursOnDay(lateNight, localDay(2026, 12, 29))).toBe(true)
+    expect(eventOccursOnDay(lateNight, localDay(2026, 12, 30))).toBe(false)
+    expect(formatEventTimeLabel(lateNight, localDay(2026, 12, 29))).toBe('10 PM–2 AM')
+  })
+
+  it('keeps timed events ending at exactly 4:00 AM next day on start day only', () => {
+    const cutoffExact = makeEvent({
+      allDay: false,
+      start: localIso(2026, 12, 29, 22, 0),
+      end: localIso(2026, 12, 30, 4, 0),
+    })
+
+    expect(eventOccursOnDay(cutoffExact, localDay(2026, 12, 29))).toBe(true)
+    expect(eventOccursOnDay(cutoffExact, localDay(2026, 12, 30))).toBe(false)
+    expect(formatEventTimeLabel(cutoffExact, localDay(2026, 12, 29))).toBe('10 PM–4 AM')
+  })
+
+  it('spans timed events ending after 4:00 AM next day across overlapped days', () => {
+    const pastCutoff = makeEvent({
+      allDay: false,
+      start: localIso(2026, 12, 29, 22, 0),
+      end: localIso(2026, 12, 30, 4, 30),
+    })
+
+    expect(eventOccursOnDay(pastCutoff, localDay(2026, 12, 29))).toBe(true)
+    expect(eventOccursOnDay(pastCutoff, localDay(2026, 12, 30))).toBe(true)
+    expect(formatEventTimeLabel(pastCutoff, localDay(2026, 12, 29))).toBe('From 10 PM')
+    expect(formatEventTimeLabel(pastCutoff, localDay(2026, 12, 30))).toBe('Until 4:30 AM')
+    expect(formatEventTimeLabel(pastCutoff)).toBe('10 PM–4:30 AM')
+  })
+
+  it('spans overnight sleepovers and multi-day timed trips with contextual labels', () => {
+    const sleepover = makeEvent({
+      allDay: false,
+      start: localIso(2026, 12, 29, 18, 0),
+      end: localIso(2026, 12, 30, 10, 0),
+    })
+    expect(eventOccursOnDay(sleepover, localDay(2026, 12, 29))).toBe(true)
+    expect(eventOccursOnDay(sleepover, localDay(2026, 12, 30))).toBe(true)
+    expect(formatEventTimeLabel(sleepover, localDay(2026, 12, 29))).toBe('From 6 PM')
+    expect(formatEventTimeLabel(sleepover, localDay(2026, 12, 30))).toBe('Until 10 AM')
+
+    const trip = makeEvent({
+      allDay: false,
+      start: localIso(2026, 12, 29, 9, 0),
+      end: localIso(2026, 12, 31, 17, 0),
+    })
+    expect(eventOccursOnDay(trip, localDay(2026, 12, 29))).toBe(true)
+    expect(eventOccursOnDay(trip, localDay(2026, 12, 30))).toBe(true)
+    expect(eventOccursOnDay(trip, localDay(2026, 12, 31))).toBe(true)
+    expect(formatEventTimeLabel(trip, localDay(2026, 12, 29))).toBe('From 9 AM')
+    expect(formatEventTimeLabel(trip, localDay(2026, 12, 30))).toBe('All day (cont.)')
+    expect(formatEventTimeLabel(trip, localDay(2026, 12, 31))).toBe('Until 5 PM')
+    expect(formatEventTimeLabel(trip)).toBe('9 AM–5 PM')
+  })
+})
+
+describe('getEventsForDay', () => {
+  it('filters blank-owner individual events under the unassigned key', () => {
+    const events = [
+      makeEvent({ id: 'ind-blank', scope: 'individual', owner: '' }),
+      makeEvent({ id: 'fam-blank', scope: 'family', owner: '' }),
+      makeEvent({ id: 'maya', scope: 'individual', owner: 'Maya' }),
+    ]
+
+    const unassigned = getEventsForDay(events, localDay(2026, 12, 29), 'unassigned')
+    expect(unassigned.map((ev) => ev.id)).toEqual(['ind-blank'])
+
+    const family = getEventsForDay(events, localDay(2026, 12, 29), 'family')
+    expect(family.map((ev) => ev.id)).toEqual(['fam-blank'])
+  })
+})
+
+describe('formatWeekRange', () => {
+  it('returns cross-year subtitle when week spans December and January', () => {
+    const week = getWeekDays(localDay(2026, 12, 28))
+    const { range, subtitle } = formatWeekRange(week)
+
+    expect(range).toBe('Dec 28 – Jan 3')
+    expect(subtitle).toBe('2026 – 2027')
+  })
+
+  it('returns single-year subtitle for normal weeks', () => {
+    const week = getWeekDays(localDay(2027, 1, 4))
+    const { range, subtitle } = formatWeekRange(week)
+
+    expect(range).toBe('Jan 4 – 10')
+    expect(subtitle).toBe('2027')
+  })
+})
+
+describe('formatSyncStatus', () => {
+  it('handles null and invalid timestamps', () => {
+    expect(formatSyncStatus(null)).toBe('Not synced yet')
+    expect(formatSyncStatus('not-a-date')).toBe('Synced')
+  })
+
+  it('formats same-day, yesterday same-year, and previous-year timestamps', () => {
+    const now = localDateTime(2027, 1, 2, 16, 0)
+    const sameDay = localDateTime(2027, 1, 2, 15, 15).toISOString()
+    const yesterdaySameYear = localDateTime(2027, 1, 1, 15, 15).toISOString()
+    const lastYear = localDateTime(2026, 12, 29, 15, 15).toISOString()
+
+    expect(formatSyncStatus(sameDay, now)).toBe('Updated 3:15 PM')
+    expect(formatSyncStatus(yesterdaySameYear, now)).toBe('Updated Jan 1, 3:15 PM')
+    expect(formatSyncStatus(lastYear, now)).toBe('Updated Dec 29, 2026, 3:15 PM')
+  })
+})
+
+describe('getDisneylandCountdown', () => {
+  it('computes calendar days accurately leading up to and past March 4, 2027', () => {
+    const dec29 = getDisneylandCountdown(localDateTime(2026, 12, 29, 10, 0))
+    expect(dec29.calendarDays).toBe(65)
+    expect(dec29.isTripDay).toBe(false)
+    expect(dec29.targetDateLabel).toContain('2027')
+
+    const jan1 = getDisneylandCountdown(localDateTime(2027, 1, 1, 8, 0))
+    expect(jan1.calendarDays).toBe(62)
+    expect(jan1.isTripDay).toBe(false)
+
+    const mar3Evening = getDisneylandCountdown(localDateTime(2027, 3, 3, 22, 30))
+    expect(mar3Evening.calendarDays).toBe(1)
+    expect(mar3Evening.isTripDay).toBe(false)
+
+    const mar4 = getDisneylandCountdown(localDateTime(2027, 3, 4, 9, 0))
+    expect(mar4.calendarDays).toBe(0)
+    expect(mar4.isTripDay).toBe(true)
+    expect(mar4.progressPercent).toBe(100)
+
+    const mar5 = getDisneylandCountdown(localDateTime(2027, 3, 5, 9, 0))
+    expect(mar5.isTripDay).toBe(false)
+    expect(mar5.targetDateLabel).toContain('2028')
+    expect(mar5.calendarDays).toBe(365) // 2028 is a leap year
+  })
+})

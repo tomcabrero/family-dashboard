@@ -4,7 +4,7 @@ export const REFRESH_INTERVAL_MS = 15 * 60 * 1000 // 15 minutes matching Apps Sc
 const CACHE_STORAGE_KEY = 'family_dashboard_events_cache_v1'
 const FETCH_TIMEOUT_MS = 18_000
 
-function sanitizeEvent(raw: unknown, fallbackIndex: number): CalendarEvent | null {
+export function sanitizeEvent(raw: unknown, fallbackIndex: number): CalendarEvent | null {
   if (!raw || typeof raw !== 'object') return null
   const record = raw as Record<string, unknown>
 
@@ -12,9 +12,7 @@ function sanitizeEvent(raw: unknown, fallbackIndex: number): CalendarEvent | nul
   if (!start) return null
 
   const title =
-    typeof record.title === 'string' && record.title.trim()
-      ? record.title.trim()
-      : 'Untitled Event'
+    typeof record.title === 'string' && record.title.trim() ? record.title.trim() : 'Untitled Event'
 
   const end = typeof record.end === 'string' && record.end ? record.end : start
   const allDay = Boolean(record.allDay)
@@ -24,8 +22,8 @@ function sanitizeEvent(raw: unknown, fallbackIndex: number): CalendarEvent | nul
   const owner =
     typeof record.owner === 'string' && record.owner.trim()
       ? record.owner.trim()
-      : scope === 'family'
-        ? 'Family'
+      : scope === 'individual'
+        ? 'Unassigned'
         : 'Family'
   const id =
     typeof record.id === 'string' && record.id
@@ -45,7 +43,7 @@ function sanitizeEvent(raw: unknown, fallbackIndex: number): CalendarEvent | nul
   }
 }
 
-function normalizePayload(payload: unknown): CalendarApiResponse {
+export function normalizePayload(payload: unknown): CalendarApiResponse {
   if (Array.isArray(payload)) {
     const events = payload
       .map((item, idx) => sanitizeEvent(item, idx))
@@ -61,14 +59,14 @@ function normalizePayload(payload: unknown): CalendarApiResponse {
     if (typeof obj.error === 'string' && obj.error) {
       throw new Error(obj.error)
     }
-    const rawEvents = Array.isArray(obj.events) ? obj.events : []
-    const events = rawEvents
+    if (!Array.isArray(obj.events)) {
+      throw new Error('Unexpected response format from calendar endpoint')
+    }
+    const events = obj.events
       .map((item, idx) => sanitizeEvent(item, idx))
       .filter((item): item is CalendarEvent => item !== null)
     const updatedAt =
-      typeof obj.updatedAt === 'string' && obj.updatedAt
-        ? obj.updatedAt
-        : new Date().toISOString()
+      typeof obj.updatedAt === 'string' && obj.updatedAt ? obj.updatedAt : new Date().toISOString()
 
     return { updatedAt, events }
   }
@@ -95,13 +93,11 @@ function saveCachedCalendarData(data: CalendarApiResponse): void {
 }
 
 export async function fetchCalendarData(): Promise<CalendarApiResponse> {
-  const apiUrl = (import.meta.env.VITE_API_URL as string | undefined)?.trim()
-  if (!apiUrl) {
-    throw new Error('Missing VITE_API_URL environment variable')
-  }
+  const apiUrl =
+    (import.meta.env.VITE_API_ENDPOINT as string | undefined)?.trim() || '/api/calendar'
 
   const controller = new AbortController()
-  const timeoutId = window.setTimeout(() => controller.abort(), FETCH_TIMEOUT_MS)
+  const timeoutId = globalThis.setTimeout(() => controller.abort(), FETCH_TIMEOUT_MS)
 
   try {
     const response = await fetch(apiUrl, {
@@ -119,6 +115,6 @@ export async function fetchCalendarData(): Promise<CalendarApiResponse> {
     saveCachedCalendarData(normalized)
     return normalized
   } finally {
-    window.clearTimeout(timeoutId)
+    globalThis.clearTimeout(timeoutId)
   }
 }
