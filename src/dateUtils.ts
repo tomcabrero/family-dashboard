@@ -23,6 +23,15 @@ export function addLocalDays(date: Date, days: number): Date {
   return new Date(date.getFullYear(), date.getMonth(), date.getDate() + days, 0, 0, 0, 0)
 }
 
+export interface MonthCalendarDayCell {
+  date: Date
+  dateKey: string
+  dayNumber: number
+  inCurrentMonth: boolean
+  isToday: boolean
+  isDisneylandDay: boolean
+}
+
 /**
  * Returns Monday at 00:00:00 local time for the week containing `referenceDate`,
  * shifted by `weekOffset` weeks (0 = current week, 1 = next week, -1 = previous week).
@@ -31,6 +40,12 @@ export function getMondayOfWeek(referenceDate: Date, weekOffset: number): Date {
   const dayOfWeek = referenceDate.getDay() // 0 = Sun, 1 = Mon, ..., 6 = Sat
   const diffToMonday = dayOfWeek === 0 ? -6 : 1 - dayOfWeek
   return addLocalDays(referenceDate, diffToMonday + weekOffset * 7)
+}
+
+export function getWeekOffsetForDate(targetDate: Date, now: Date): number {
+  const targetMonday = getMondayOfWeek(targetDate, 0)
+  const currentMonday = getMondayOfWeek(now, 0)
+  return Math.round((targetMonday.getTime() - currentMonday.getTime()) / (7 * MS_PER_DAY))
 }
 
 export function getWeekDays(mondayStart: Date): Date[] {
@@ -179,6 +194,13 @@ const MODAL_DATE_FMT = new Intl.DateTimeFormat('en-US', {
   day: 'numeric',
   year: 'numeric',
 })
+const WEEKDAY_LONG_FMT = new Intl.DateTimeFormat('en-US', { weekday: 'long' })
+const DAY_TITLE_FMT = new Intl.DateTimeFormat('en-US', {
+  weekday: 'short',
+  month: 'short',
+  day: 'numeric',
+})
+const MONTH_YEAR_FMT = new Intl.DateTimeFormat('en-US', { month: 'long', year: 'numeric' })
 
 export function formatDayShortName(day: Date): string {
   return DAY_NAME_SHORT_FMT.format(day).toUpperCase()
@@ -186,6 +208,57 @@ export function formatDayShortName(day: Date): string {
 
 export function formatDayMonthShort(day: Date): string {
   return SHORT_MONTH_FMT.format(day)
+}
+
+export function formatDayViewHeader(
+  day: Date,
+  now: Date,
+): { eyebrow: string; title: string; subtitle: string; fullDate: string } {
+  let eyebrow: string
+  if (isSameLocalDay(day, now)) {
+    eyebrow = 'Today'
+  } else if (isSameLocalDay(day, addLocalDays(now, 1))) {
+    eyebrow = 'Tomorrow'
+  } else if (isSameLocalDay(day, addLocalDays(now, -1))) {
+    eyebrow = 'Yesterday'
+  } else {
+    eyebrow = WEEKDAY_LONG_FMT.format(day)
+  }
+
+  return {
+    eyebrow,
+    title: DAY_TITLE_FMT.format(day),
+    subtitle: String(day.getFullYear()),
+    fullDate: MODAL_DATE_FMT.format(day),
+  }
+}
+
+export function getMonthCalendarGrid(
+  year: number,
+  monthIndex: number,
+  now: Date,
+): { monthTitle: string; cells: MonthCalendarDayCell[] } {
+  const firstOfMonth = new Date(year, monthIndex, 1, 0, 0, 0, 0)
+  const targetYear = firstOfMonth.getFullYear()
+  const targetMonth = firstOfMonth.getMonth()
+  const gridStart = getMondayOfWeek(firstOfMonth, 0)
+
+  const cells: MonthCalendarDayCell[] = Array.from({ length: 42 }, (_, idx) => {
+    const date = addLocalDays(gridStart, idx)
+    return {
+      date,
+      dateKey: toLocalDateKey(date),
+      dayNumber: date.getDate(),
+      inCurrentMonth: date.getFullYear() === targetYear && date.getMonth() === targetMonth,
+      isToday: isSameLocalDay(date, now),
+      isDisneylandDay: date.getMonth() === 2 && date.getDate() === 4 && date.getFullYear() >= 2027,
+    }
+  })
+
+  return {
+    monthTitle: MONTH_YEAR_FMT.format(firstOfMonth),
+    cells,
+  }
 }
 
 export function formatWeekRange(days: readonly Date[]): { range: string; subtitle: string } {

@@ -1,5 +1,7 @@
 export type EventScope = 'family' | 'individual'
 
+export type CalendarViewMode = 'week' | 'day'
+
 export interface CalendarEvent {
   id: string
   title: string

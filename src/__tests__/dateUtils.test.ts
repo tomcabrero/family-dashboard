@@ -1,12 +1,15 @@
 import { describe, expect, it } from 'vitest'
 import {
   eventOccursOnDay,
+  formatDayViewHeader,
   formatEventTimeLabel,
   formatSyncStatus,
   formatWeekRange,
   getDisneylandCountdown,
   getEventsForDay,
+  getMonthCalendarGrid,
   getWeekDays,
+  getWeekOffsetForDate,
   parseEventDate,
 } from '../dateUtils.ts'
 import type { CalendarEvent } from '../types.ts'
@@ -216,5 +219,102 @@ describe('getDisneylandCountdown', () => {
     expect(mar5.isTripDay).toBe(false)
     expect(mar5.targetDateLabel).toContain('2028')
     expect(mar5.calendarDays).toBe(365) // 2028 is a leap year
+  })
+})
+
+describe('getWeekOffsetForDate', () => {
+  it('computes signed week offsets anchored on Monday', () => {
+    const now = localDay(2026, 12, 30) // Wednesday (week starts Mon Dec 28)
+
+    expect(getWeekOffsetForDate(localDay(2026, 12, 28), now)).toBe(0)
+    expect(getWeekOffsetForDate(localDay(2027, 1, 3), now)).toBe(0) // Sunday of same week
+    expect(getWeekOffsetForDate(localDay(2027, 1, 4), now)).toBe(1) // Next Monday
+    expect(getWeekOffsetForDate(localDay(2026, 12, 27), now)).toBe(-1) // Previous Sunday
+    expect(getWeekOffsetForDate(localDay(2027, 3, 4), now)).toBe(9)
+  })
+})
+
+describe('formatDayViewHeader', () => {
+  it('uses Today, Tomorrow, Yesterday, and weekday eyebrow labels', () => {
+    const now = localDay(2026, 12, 30) // Wednesday
+
+    expect(formatDayViewHeader(localDay(2026, 12, 30), now)).toEqual({
+      eyebrow: 'Today',
+      title: 'Wed, Dec 30',
+      subtitle: '2026',
+      fullDate: 'Wednesday, December 30, 2026',
+    })
+
+    expect(formatDayViewHeader(localDay(2026, 12, 31), now)).toEqual({
+      eyebrow: 'Tomorrow',
+      title: 'Thu, Dec 31',
+      subtitle: '2026',
+      fullDate: 'Thursday, December 31, 2026',
+    })
+
+    expect(formatDayViewHeader(localDay(2026, 12, 29), now)).toEqual({
+      eyebrow: 'Yesterday',
+      title: 'Tue, Dec 29',
+      subtitle: '2026',
+      fullDate: 'Tuesday, December 29, 2026',
+    })
+
+    expect(formatDayViewHeader(localDay(2027, 1, 7), now)).toEqual({
+      eyebrow: 'Thursday',
+      title: 'Thu, Jan 7',
+      subtitle: '2027',
+      fullDate: 'Thursday, January 7, 2027',
+    })
+  })
+})
+
+describe('getMonthCalendarGrid', () => {
+  it('builds 42 Monday-start cells spanning adjacent months and marks today', () => {
+    const now = localDay(2026, 12, 30)
+    const { monthTitle, cells } = getMonthCalendarGrid(2026, 11, now)
+
+    expect(monthTitle).toBe('December 2026')
+    expect(cells).toHaveLength(42)
+
+    // Dec 1, 2026 is a Tuesday, so Monday Nov 30 starts the grid
+    expect(cells[0].dateKey).toBe('2026-11-30')
+    expect(cells[0].dayNumber).toBe(30)
+    expect(cells[0].inCurrentMonth).toBe(false)
+    expect(cells[0].date.getDay()).toBe(1)
+
+    expect(cells[1].dateKey).toBe('2026-12-01')
+    expect(cells[1].inCurrentMonth).toBe(true)
+
+    const todayCell = cells.find((cell) => cell.dateKey === '2026-12-30')
+    expect(todayCell?.isToday).toBe(true)
+    expect(cells.filter((cell) => cell.isToday)).toHaveLength(1)
+
+    expect(cells[41].dateKey).toBe('2027-01-10')
+    expect(cells[41].inCurrentMonth).toBe(false)
+  })
+
+  it('marks March 4 as isDisneylandDay for 2027 and later only', () => {
+    const now = localDay(2026, 12, 30)
+    const march2026 = getMonthCalendarGrid(2026, 2, now)
+    expect(march2026.cells.some((cell) => cell.isDisneylandDay)).toBe(false)
+
+    const march2027 = getMonthCalendarGrid(2027, 2, now)
+    const disney2027 = march2027.cells.filter((cell) => cell.isDisneylandDay)
+    expect(disney2027.map((cell) => cell.dateKey)).toEqual(['2027-03-04'])
+
+    const march2028 = getMonthCalendarGrid(2028, 2, now)
+    const disney2028 = march2028.cells.filter((cell) => cell.isDisneylandDay)
+    expect(disney2028.map((cell) => cell.dateKey)).toEqual(['2028-03-04'])
+  })
+
+  it('handles cross-year monthIndex navigation cleanly', () => {
+    const now = localDay(2026, 12, 30)
+    const nextJan = getMonthCalendarGrid(2026, 12, now)
+    expect(nextJan.monthTitle).toBe('January 2027')
+    expect(nextJan.cells.filter((cell) => cell.inCurrentMonth)).toHaveLength(31)
+
+    const prevDec = getMonthCalendarGrid(2027, -1, now)
+    expect(prevDec.monthTitle).toBe('December 2026')
+    expect(prevDec.cells.filter((cell) => cell.inCurrentMonth)).toHaveLength(31)
   })
 })

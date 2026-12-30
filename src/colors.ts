@@ -11,6 +11,15 @@ const FAMILY_THEME: OwnerColorTheme = {
   text: '#8C3116',
 }
 
+const FAMILY_THEME_DARK: OwnerColorTheme = {
+  id: 'terracotta',
+  accent: '#F07552',
+  softBg: 'rgba(240, 117, 82, 0.15)',
+  softBorder: 'rgba(240, 117, 82, 0.34)',
+  badgeBg: 'rgba(240, 117, 82, 0.24)',
+  text: '#FCD6C9',
+}
+
 const PERSON_PALETTE: readonly OwnerColorTheme[] = [
   {
     id: 'ocean',
@@ -86,6 +95,81 @@ const PERSON_PALETTE: readonly OwnerColorTheme[] = [
   },
 ]
 
+const PERSON_PALETTE_DARK: readonly OwnerColorTheme[] = [
+  {
+    id: 'ocean',
+    accent: '#60A5FA',
+    softBg: 'rgba(96, 165, 250, 0.15)',
+    softBorder: 'rgba(96, 165, 250, 0.34)',
+    badgeBg: 'rgba(96, 165, 250, 0.24)',
+    text: '#DBEAFE',
+  },
+  {
+    id: 'emerald',
+    accent: '#34D399',
+    softBg: 'rgba(52, 211, 153, 0.15)',
+    softBorder: 'rgba(52, 211, 153, 0.34)',
+    badgeBg: 'rgba(52, 211, 153, 0.24)',
+    text: '#D1FAE5',
+  },
+  {
+    id: 'plum',
+    accent: '#A78BFA',
+    softBg: 'rgba(167, 139, 250, 0.15)',
+    softBorder: 'rgba(167, 139, 250, 0.34)',
+    badgeBg: 'rgba(167, 139, 250, 0.24)',
+    text: '#EDE9FE',
+  },
+  {
+    id: 'amber',
+    accent: '#FBBF24',
+    softBg: 'rgba(251, 191, 36, 0.15)',
+    softBorder: 'rgba(251, 191, 36, 0.34)',
+    badgeBg: 'rgba(251, 191, 36, 0.24)',
+    text: '#FEF3C7',
+  },
+  {
+    id: 'rose',
+    accent: '#F472B6',
+    softBg: 'rgba(244, 114, 182, 0.15)',
+    softBorder: 'rgba(244, 114, 182, 0.34)',
+    badgeBg: 'rgba(244, 114, 182, 0.24)',
+    text: '#FCE7F3',
+  },
+  {
+    id: 'teal',
+    accent: '#2DD4BF',
+    softBg: 'rgba(45, 212, 191, 0.15)',
+    softBorder: 'rgba(45, 212, 191, 0.34)',
+    badgeBg: 'rgba(45, 212, 191, 0.24)',
+    text: '#CCFBF1',
+  },
+  {
+    id: 'indigo',
+    accent: '#818CF8',
+    softBg: 'rgba(129, 140, 248, 0.15)',
+    softBorder: 'rgba(129, 140, 248, 0.34)',
+    badgeBg: 'rgba(129, 140, 248, 0.24)',
+    text: '#E0E7FF',
+  },
+  {
+    id: 'olive',
+    accent: '#A3E635',
+    softBg: 'rgba(163, 230, 53, 0.15)',
+    softBorder: 'rgba(163, 230, 53, 0.34)',
+    badgeBg: 'rgba(163, 230, 53, 0.24)',
+    text: '#ECFCCB',
+  },
+  {
+    id: 'crimson',
+    accent: '#F87171',
+    softBg: 'rgba(248, 113, 113, 0.15)',
+    softBorder: 'rgba(248, 113, 113, 0.34)',
+    badgeBg: 'rgba(248, 113, 113, 0.24)',
+    text: '#FEE2E2',
+  },
+]
+
 const PRESET_OWNER_SLOTS: Readonly<Record<string, number>> = {
   tomas: 0,
 }
@@ -148,13 +232,18 @@ function saveAssignments(assignments: Record<string, number>): void {
 }
 
 const ownerAssignments: Record<string, number> = loadAssignments()
-const overflowAssignments = new Map<string, OwnerColorTheme>()
+const overflowHues = new Map<string, number>()
 
-function createOverflowTheme(key: string): OwnerColorTheme {
-  const usedIds = new Set(Array.from(overflowAssignments.values(), (theme) => theme.id))
-  let hue = Math.round((hashOwnerKey(key) * 137.508) % 360) % 360
-  for (let attempt = 0; attempt < 360 && usedIds.has(`overflow-${hue}`); attempt++) {
-    hue = Math.round((hue + 137.508) % 360) % 360
+function buildOverflowTheme(hue: number, isDark: boolean): OwnerColorTheme {
+  if (isDark) {
+    return {
+      id: `overflow-${hue}`,
+      accent: `hsl(${hue}, 78%, 62%)`,
+      softBg: `hsla(${hue}, 70%, 50%, 0.15)`,
+      softBorder: `hsla(${hue}, 70%, 55%, 0.35)`,
+      badgeBg: `hsla(${hue}, 75%, 52%, 0.25)`,
+      text: `hsl(${hue}, 88%, 86%)`,
+    }
   }
   return {
     id: `overflow-${hue}`,
@@ -166,35 +255,45 @@ function createOverflowTheme(key: string): OwnerColorTheme {
   }
 }
 
+function assignOverflowHue(key: string): number {
+  const usedIds = new Set(Array.from(overflowHues.values(), (hue) => `overflow-${hue}`))
+  let hue = Math.round((hashOwnerKey(key) * 137.508) % 360) % 360
+  for (let attempt = 0; attempt < 360 && usedIds.has(`overflow-${hue}`); attempt++) {
+    hue = Math.round((hue + 137.508) % 360) % 360
+  }
+  return hue
+}
+
 export function resetOwnerColorStateForTests(): void {
   for (const key of Object.keys(ownerAssignments)) {
     delete ownerAssignments[key]
   }
   Object.assign(ownerAssignments, loadAssignments())
-  overflowAssignments.clear()
+  overflowHues.clear()
 }
 
-export function getColorForOwner(ownerName: string): OwnerColorTheme {
+export function getColorForOwner(ownerName: string, isDark = false): OwnerColorTheme {
+  const palette = isDark ? PERSON_PALETTE_DARK : PERSON_PALETTE
   const key = normalizeOwnerKey(ownerName)
   if (key === 'family') {
-    return FAMILY_THEME
+    return isDark ? FAMILY_THEME_DARK : FAMILY_THEME
   }
 
   const existing = ownerAssignments[key]
   if (existing !== undefined) {
-    return PERSON_PALETTE[existing]
+    return palette[existing]
   }
 
-  const existingOverflow = overflowAssignments.get(key)
-  if (existingOverflow !== undefined) {
-    return existingOverflow
+  const existingOverflowHue = overflowHues.get(key)
+  if (existingOverflowHue !== undefined) {
+    return buildOverflowTheme(existingOverflowHue, isDark)
   }
 
   const usedSlots = new Set(Object.values(ownerAssignments))
   if (usedSlots.size >= PERSON_PALETTE.length) {
-    const theme = createOverflowTheme(key)
-    overflowAssignments.set(key, theme)
-    return theme
+    const hue = assignOverflowHue(key)
+    overflowHues.set(key, hue)
+    return buildOverflowTheme(hue, isDark)
   }
 
   const startSlot = hashOwnerKey(key) % PERSON_PALETTE.length
@@ -210,7 +309,7 @@ export function getColorForOwner(ownerName: string): OwnerColorTheme {
 
   ownerAssignments[key] = chosenSlot
   saveAssignments(ownerAssignments)
-  return PERSON_PALETTE[chosenSlot]
+  return palette[chosenSlot]
 }
 
 export interface OwnerSummary {
@@ -224,6 +323,7 @@ export interface OwnerSummary {
 export function collectOwners(
   allEvents: readonly CalendarEvent[],
   weekEvents: readonly CalendarEvent[],
+  isDark = false,
 ): OwnerSummary[] {
   const labelsByKey = new Map<string, string>()
   const weekCounts = new Map<string, number>()
@@ -251,7 +351,7 @@ export function collectOwners(
     summaries.push({
       key,
       label,
-      theme: getColorForOwner(label),
+      theme: getColorForOwner(label, isDark),
       weekCount: weekCounts.get(key) ?? 0,
       isFamily: key === 'family',
     })

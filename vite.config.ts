@@ -1,6 +1,6 @@
 import { type Plugin, defineConfig, loadEnv } from 'vite'
 
-function calendarDevProxy(targetUrl: string): Plugin {
+function calendarDevProxy(mode: string): Plugin {
   return {
     name: 'calendar-dev-proxy',
     configureServer(server) {
@@ -20,6 +20,9 @@ function calendarDevProxy(targetUrl: string): Plugin {
           res.end(JSON.stringify({ error: 'Method not allowed' }))
           return
         }
+
+        const env = loadEnv(mode, process.cwd(), '')
+        const targetUrl = (env.APPS_SCRIPT_URL || env.VITE_API_URL || '').trim()
 
         if (!targetUrl) {
           res.statusCode = 500
@@ -61,14 +64,11 @@ function calendarDevProxy(targetUrl: string): Plugin {
 
 // https://vite.dev/config/
 export default defineConfig(({ mode }) => {
-  const env = loadEnv(mode, process.cwd(), '')
-  const targetUrl = (env.APPS_SCRIPT_URL || env.VITE_API_URL || '').trim()
-
   return {
     devtools: {
       // Remove this `apply` property to enable devtools for build as well
       apply: 'serve',
     },
-    plugins: [calendarDevProxy(targetUrl)],
+    plugins: [calendarDevProxy(mode)],
   }
 })

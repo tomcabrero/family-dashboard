@@ -1,12 +1,14 @@
 import '@fontsource-variable/inter'
 import './style.css'
-import type { CalendarEvent } from './types.ts'
+import type { CalendarEvent, CalendarViewMode } from './types.ts'
 import { fetchCalendarData, loadCachedCalendarData, REFRESH_INTERVAL_MS } from './api.ts'
 import { collectOwners, getColorForOwner, getOwnerDisplayName } from './colors.ts'
 import {
+  addLocalDays,
   formatClock,
   formatDayMonthShort,
   formatDayShortName,
+  formatDayViewHeader,
   formatEventTimeLabel,
   formatModalEventDateTime,
   formatSyncStatus,
@@ -16,37 +18,74 @@ import {
   getEventsForDay,
   getEventsForWeek,
   getMondayOfWeek,
+  getMonthCalendarGrid,
   getWeekDays,
+  getWeekOffsetForDate,
   isPastLocalDay,
   isSameLocalDay,
+  parseEventDate,
+  startOfLocalDay,
   toLocalDateKey,
 } from './dateUtils.ts'
+import {
+  fetchWeatherData,
+  loadCachedWeatherData,
+  renderWeatherIconSvg,
+  WEATHER_REFRESH_INTERVAL_MS,
+  type WeatherData,
+} from './weather.ts'
+import { resolveThemeStatus, toggleManualThemeOverride, type ThemeStatus } from './themeMode.ts'
+import {
+  buildDayTimelineModel,
+  DAY_TIMELINE_HOUR_HEIGHT_PX,
+  getNowIndicatorTopPx,
+  getWeekEventVisualSpec,
+} from './timelineLayout.ts'
 
 const IDLE_RESET_MS = 3 * 60 * 1000 // Return to current week after 3 min of touch inactivity
 const CLOCK_TICK_MS = 15 * 1000 // Low-power 15s clock check for Android WebView kiosk
 
+const PICKER_WEEKDAYS = ['MON', 'TUE', 'WED', 'THU', 'FRI', 'SAT', 'SUN'] as const
+
 interface AppState {
   events: CalendarEvent[]
   updatedAt: string | null
+  viewMode: CalendarViewMode
   weekOffset: number
+  selectedDate: Date
   ownerFilterKey: string | null
   selectedEvent: CalendarEvent | null
+  monthPickerOpen: boolean
+  monthPickerYear: number
+  monthPickerMonth: number
+  pendingDayAutoScroll: boolean
+  themeStatus: ThemeStatus
+  weather: WeatherData | null
   isSyncing: boolean
   syncError: string | null
   now: Date
 }
 
+const initialNow = new Date()
 const cached = loadCachedCalendarData()
 
 const state: AppState = {
   events: cached?.events ?? [],
   updatedAt: cached?.updatedAt ?? null,
+  viewMode: 'week',
   weekOffset: 0,
+  selectedDate: startOfLocalDay(initialNow),
   ownerFilterKey: null,
   selectedEvent: null,
+  monthPickerOpen: false,
+  monthPickerYear: initialNow.getFullYear(),
+  monthPickerMonth: initialNow.getMonth(),
+  pendingDayAutoScroll: false,
+  themeStatus: resolveThemeStatus(initialNow),
+  weather: loadCachedWeatherData(),
   isSyncing: false,
   syncError: null,
-  now: new Date(),
+  now: initialNow,
 }
 
 const appRoot = document.querySelector<HTMLDivElement>('#app')
@@ -56,6 +95,7 @@ if (!appRoot) {
 
 let idleTimerId: number | null = null
 let lastFetchedAtMs = 0
+let isWeatherSyncing = false
 let lastRenderedDayKey = toLocalDateKey(state.now)
 let lastModalTriggerSelector: { id: string; start: string } | null = null
 
@@ -64,6 +104,24 @@ function getMinuteKey(date: Date): string {
 }
 
 let lastMinuteKey = getMinuteKey(state.now)
+
+function syncDocumentTheme(): void {
+  document.documentElement.dataset.theme = state.themeStatus.mode
+}
+
+function getActiveAnchorDate(): Date {
+  if (state.viewMode === 'day') return state.selectedDate
+  return state.weekOffset === 0
+    ? startOfLocalDay(state.now)
+    : getMondayOfWeek(state.now, state.weekOffset)
+}
+
+function formatHourAxisLabel(hour: number): string {
+  if (hour === 0) return '12 AM'
+  if (hour < 12) return `${hour} AM`
+  if (hour === 12) return '12 PM'
+  return `${hour - 12} PM`
+}
 
 function computeSyncLabel(): string {
   if (state.isSyncing) return 'Syncing…'
@@ -89,12 +147,12 @@ function closeEventModal(): void {
   scheduleIdleReset()
   render()
   if (trigger) {
-    const cards = appRoot!.querySelectorAll<HTMLButtonElement>(
-      '.event-card[data-event-id][data-event-start]',
+    const candidates = appRoot!.querySelectorAll<HTMLButtonElement>(
+      '[data-event-id][data-event-start]',
     )
-    for (const card of cards) {
-      if (card.dataset.eventId === trigger.id && card.dataset.eventStart === trigger.start) {
-        card.focus()
+    for (const el of candidates) {
+      if (el.dataset.eventId === trigger.id && el.dataset.eventStart === trigger.start) {
+        el.focus()
         break
       }
     }
@@ -110,25 +168,109 @@ function escapeHtml(raw: string): string {
     .replace(/'/g, '&#39;')
 }
 
+function isAwayFromHome(): boolean {
+  return (
+    state.viewMode !== 'week' ||
+    state.weekOffset !== 0 ||
+    state.ownerFilterKey !== null ||
+    state.selectedEvent !== null ||
+    state.monthPickerOpen
+  )
+}
+
 function scheduleIdleReset(): void {
   if (idleTimerId !== null) {
     window.clearTimeout(idleTimerId)
     idleTimerId = null
   }
 
-  const isAwayFromHome =
-    state.weekOffset !== 0 || state.ownerFilterKey !== null || state.selectedEvent !== null
-
-  if (!isAwayFromHome) return
+  if (!isAwayFromHome()) return
 
   idleTimerId = window.setTimeout(() => {
+    const now = new Date()
+    state.viewMode = 'week'
     state.weekOffset = 0
+    state.selectedDate = startOfLocalDay(now)
     state.ownerFilterKey = null
     state.selectedEvent = null
+    state.monthPickerOpen = false
+    state.pendingDayAutoScroll = false
     lastModalTriggerSelector = null
-    state.now = new Date()
+    state.now = now
+    const nextTheme = resolveThemeStatus(now)
+    state.themeStatus = nextTheme
+    syncDocumentTheme()
     render()
   }, IDLE_RESET_MS)
+}
+
+function switchToDayView(targetDate: Date): void {
+  const normalized = startOfLocalDay(targetDate)
+  state.selectedDate = normalized
+  state.weekOffset = getWeekOffsetForDate(normalized, state.now)
+  state.viewMode = 'day'
+  state.pendingDayAutoScroll = true
+  state.monthPickerOpen = false
+  scheduleIdleReset()
+  render()
+}
+
+function switchToWeekView(): void {
+  state.weekOffset = getWeekOffsetForDate(state.selectedDate, state.now)
+  state.viewMode = 'week'
+  state.pendingDayAutoScroll = false
+  state.monthPickerOpen = false
+  scheduleIdleReset()
+  render()
+}
+
+function stepNavigation(delta: -1 | 1): void {
+  if (state.viewMode === 'day') {
+    const nextDate = addLocalDays(state.selectedDate, delta)
+    state.selectedDate = nextDate
+    state.weekOffset = getWeekOffsetForDate(nextDate, state.now)
+    state.pendingDayAutoScroll = true
+  } else {
+    state.weekOffset += delta
+  }
+  state.monthPickerOpen = false
+  scheduleIdleReset()
+  render()
+}
+
+function jumpToToday(): void {
+  const today = startOfLocalDay(state.now)
+  state.weekOffset = 0
+  state.selectedDate = today
+  state.monthPickerOpen = false
+  if (state.viewMode === 'day') {
+    state.pendingDayAutoScroll = true
+  }
+  scheduleIdleReset()
+  render()
+}
+
+function renderThemeIconSvg(isDark: boolean): string {
+  if (isDark) {
+    return `
+      <svg class="theme-toggle-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <circle cx="12" cy="12" r="4"></circle>
+        <path d="M12 2v2"></path>
+        <path d="M12 20v2"></path>
+        <path d="m4.93 4.93 1.41 1.41"></path>
+        <path d="m17.66 17.66 1.41 1.41"></path>
+        <path d="M2 12h2"></path>
+        <path d="M20 12h2"></path>
+        <path d="m6.34 17.66-1.41 1.41"></path>
+        <path d="m19.07 4.93-1.41 1.41"></path>
+      </svg>
+    `
+  }
+  return `
+    <svg class="theme-toggle-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+      <path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"></path>
+    </svg>
+  `
 }
 
 function renderCastleSvg(): string {
@@ -160,27 +302,57 @@ function renderCastleSvg(): string {
   `
 }
 
-function renderEventCard(ev: CalendarEvent, day: Date): string {
+function renderEventCard(ev: CalendarEvent, day: Date, isDark: boolean): string {
   const ownerLabel = getOwnerDisplayName(ev)
-  const theme = getColorForOwner(ownerLabel)
+  const theme = getColorForOwner(ownerLabel, isDark)
   const timeLabel = formatEventTimeLabel(ev, day)
+  const spec = getWeekEventVisualSpec(ev, day)
+
+  const styleAttr = `
+    --ev-accent: ${theme.accent};
+    --ev-bg: ${theme.softBg};
+    --ev-border: ${theme.softBorder};
+    --ev-badge-bg: ${theme.badgeBg};
+    --ev-ink: ${theme.text};
+  `
+
+  if (spec.tier === 'all-day') {
+    return `
+      <button
+        type="button"
+        class="event-card tier-all-day is-span-full"
+        data-event-id="${escapeHtml(ev.id)}"
+        data-event-start="${escapeHtml(ev.start)}"
+        style="${styleAttr}"
+      >
+        <span class="event-allday-tag">${escapeHtml(timeLabel)}</span>
+        <span class="event-title">${escapeHtml(ev.title)}</span>
+        ${ev.location ? `<span class="event-location">📍 ${escapeHtml(ev.location)}</span>` : ''}
+        <span class="event-owner-chip">
+          <span class="event-owner-chip-dot"></span>
+          ${escapeHtml(ownerLabel)}
+        </span>
+      </button>
+    `
+  }
 
   return `
     <button
       type="button"
-      class="event-card"
+      class="event-card tier-${spec.tier} ${spec.spanFullRow ? 'is-span-full' : ''}"
       data-event-id="${escapeHtml(ev.id)}"
       data-event-start="${escapeHtml(ev.start)}"
-      style="
-        --ev-accent: ${theme.accent};
-        --ev-bg: ${theme.softBg};
-        --ev-border: ${theme.softBorder};
-        --ev-badge-bg: ${theme.badgeBg};
-        --ev-ink: ${theme.text};
-      "
+      style="${styleAttr}"
     >
       <div class="event-top-line">
-        <span class="event-time">${escapeHtml(timeLabel)}</span>
+        <span class="event-time-group">
+          <span class="event-time">${escapeHtml(timeLabel)}</span>
+          ${
+            spec.durationBadge
+              ? `<span class="event-duration-pill">${escapeHtml(spec.durationBadge)}</span>`
+              : ''
+          }
+        </span>
         <span class="event-owner-chip">
           <span class="event-owner-chip-dot"></span>
           ${escapeHtml(ownerLabel)}
@@ -190,14 +362,20 @@ function renderEventCard(ev: CalendarEvent, day: Date): string {
         <span class="event-title">${escapeHtml(ev.title)}</span>
         ${ev.location ? `<span class="event-location">📍 ${escapeHtml(ev.location)}</span>` : ''}
       </div>
+      <div class="event-duration-bar-track" aria-hidden="true">
+        <div class="event-duration-bar-fill" style="width: ${spec.durationBarPercent}%"></div>
+      </div>
     </button>
   `
 }
 
-function renderDayRow(day: Date, index: number): string {
+function renderDayRow(day: Date, index: number, isDark: boolean): string {
   const isToday = isSameLocalDay(day, state.now)
   const isPast = !isToday && isPastLocalDay(day, state.now)
+  const dayKey = toLocalDateKey(day)
   const dayEvents = getEventsForDay(state.events, day, state.ownerFilterKey)
+  const forecast = state.weather?.dailyByDate[dayKey]
+  const dayHeader = formatDayViewHeader(day, state.now)
 
   const densityClass =
     dayEvents.length === 0
@@ -211,16 +389,29 @@ function renderDayRow(day: Date, index: number): string {
   return `
     <section
       class="day-row ${densityClass} ${isToday ? 'is-today' : ''} ${isPast ? 'is-past' : ''}"
-      data-day="${toLocalDateKey(day)}"
+      data-day="${dayKey}"
     >
-      <div class="day-badge-col">
+      <button
+        type="button"
+        class="day-badge-col"
+        data-open-day="${dayKey}"
+        aria-label="Open day view for ${escapeHtml(dayHeader.fullDate)}"
+      >
         <span class="day-dow">${escapeHtml(formatDayShortName(day))}</span>
         <div class="day-num-line">
           <span class="day-num">${day.getDate()}</span>
           ${showMonth ? `<span class="day-month">${escapeHtml(formatDayMonthShort(day))}</span>` : ''}
         </div>
         ${isToday ? '<span class="today-tag">Today</span>' : ''}
-      </div>
+        ${
+          forecast
+            ? `<span class="day-weather-mini" title="${escapeHtml(`${forecast.conditionLabel} · High ${forecast.highC}°C / Low ${forecast.lowC}°C`)}">
+                ${renderWeatherIconSvg(forecast.iconKind, 'mini-weather-svg')}
+                <span>${forecast.highC}°/${forecast.lowC}°</span>
+              </span>`
+            : ''
+        }
+      </button>
       <div class="day-events-col">
         ${
           dayEvents.length === 0
@@ -230,11 +421,314 @@ function renderDayRow(day: Date, index: number): string {
                   : 'No events scheduled'
               }</span>`
             : `<div class="events-grid ${dayEvents.length === 1 ? 'count-1' : 'count-multi'}">
-                ${dayEvents.map((ev) => renderEventCard(ev, day)).join('')}
+                ${dayEvents.map((ev) => renderEventCard(ev, day, isDark)).join('')}
               </div>`
         }
       </div>
     </section>
+  `
+}
+
+function renderDayView(isDark: boolean): { html: string; autoScrollTopPx: number } {
+  const day = state.selectedDate
+  const dayKey = toLocalDateKey(day)
+  const dayHeader = formatDayViewHeader(day, state.now)
+  const isToday = isSameLocalDay(day, state.now)
+  const dayEvents = getEventsForDay(state.events, day, state.ownerFilterKey)
+  const model = buildDayTimelineModel(dayEvents, day, DAY_TIMELINE_HOUR_HEIGHT_PX)
+  const forecast = state.weather?.dailyByDate[dayKey]
+  const clock = formatClock(state.now)
+
+  const hourRowsHtml = Array.from({ length: 24 }, (_, hour) => {
+    const topPx = hour * DAY_TIMELINE_HOUR_HEIGHT_PX
+    return `
+      <div
+        class="day-timeline-hour-row"
+        style="top: ${topPx}px; height: ${DAY_TIMELINE_HOUR_HEIGHT_PX}px"
+      >
+        <span class="day-timeline-hour-label">${formatHourAxisLabel(hour)}</span>
+      </div>
+    `
+  }).join('')
+
+  const allDayHtml =
+    model.allDayEvents.length > 0
+      ? `
+        <div class="day-allday-strip">
+          <span class="day-allday-label">All Day</span>
+          <div class="day-allday-list">
+            ${model.allDayEvents
+              .map((ev) => {
+                const ownerLabel = getOwnerDisplayName(ev)
+                const theme = getColorForOwner(ownerLabel, isDark)
+                return `
+                  <button
+                    type="button"
+                    class="day-allday-pill"
+                    data-event-id="${escapeHtml(ev.id)}"
+                    data-event-start="${escapeHtml(ev.start)}"
+                    style="
+                      --ev-accent: ${theme.accent};
+                      --ev-bg: ${theme.softBg};
+                      --ev-border: ${theme.softBorder};
+                      --ev-badge-bg: ${theme.badgeBg};
+                      --ev-ink: ${theme.text};
+                    "
+                  >
+                    <span class="day-allday-pill-title">${escapeHtml(ev.title)}</span>
+                    <span class="event-owner-chip">
+                      <span class="event-owner-chip-dot"></span>
+                      ${escapeHtml(ownerLabel)}
+                    </span>
+                  </button>
+                `
+              })
+              .join('')}
+          </div>
+        </div>
+      `
+      : ''
+
+  const timedEventsHtml = model.timedEvents
+    .map((item) => {
+      const ev = item.event
+      const ownerLabel = getOwnerDisplayName(ev)
+      const theme = getColorForOwner(ownerLabel, isDark)
+      const timeLabel = formatEventTimeLabel(ev, day)
+      const widthPct = 100 / item.totalColumns
+      const leftPct = item.columnIndex * widthPct
+      const metaParts: string[] = []
+      if (ev.location) metaParts.push(`📍 ${ev.location}`)
+      if (ev.description && item.heightPx >= 112)
+        metaParts.push(ev.description.replace(/\s+/g, ' '))
+      const showMeta = !item.isCompact && item.heightPx >= 88 && metaParts.length > 0
+
+      const styleAttr = `
+        top: ${item.topPx}px;
+        height: ${item.heightPx}px;
+        left: calc(${leftPct}% + 3px);
+        width: calc(${widthPct}% - 6px);
+        --ev-accent: ${theme.accent};
+        --ev-bg: ${theme.softBg};
+        --ev-border: ${theme.softBorder};
+        --ev-badge-bg: ${theme.badgeBg};
+        --ev-ink: ${theme.text};
+      `
+
+      if (item.isCompact) {
+        return `
+          <button
+            type="button"
+            class="day-timeline-event is-compact"
+            data-event-id="${escapeHtml(ev.id)}"
+            data-event-start="${escapeHtml(ev.start)}"
+            style="${styleAttr}"
+          >
+            <span class="day-tl-time-group">
+              <span class="day-tl-time">${escapeHtml(timeLabel)}</span>
+              <span class="event-duration-pill">${escapeHtml(item.durationBadge)}</span>
+            </span>
+            <span class="day-tl-title">${escapeHtml(ev.title)}</span>
+            <span class="event-owner-chip">
+              <span class="event-owner-chip-dot"></span>
+              ${escapeHtml(ownerLabel)}
+            </span>
+          </button>
+        `
+      }
+
+      return `
+        <button
+          type="button"
+          class="day-timeline-event"
+          data-event-id="${escapeHtml(ev.id)}"
+          data-event-start="${escapeHtml(ev.start)}"
+          style="${styleAttr}"
+        >
+          <div class="day-tl-top">
+            <span class="day-tl-time-group">
+              <span class="day-tl-time">${escapeHtml(timeLabel)}</span>
+              <span class="event-duration-pill">${escapeHtml(item.durationBadge)}</span>
+            </span>
+            <span class="event-owner-chip">
+              <span class="event-owner-chip-dot"></span>
+              ${escapeHtml(ownerLabel)}
+            </span>
+          </div>
+          <div class="day-tl-title">${escapeHtml(ev.title)}</div>
+          ${showMeta ? `<div class="day-tl-meta">${escapeHtml(metaParts.join(' · '))}</div>` : ''}
+        </button>
+      `
+    })
+    .join('')
+
+  const nowLineHtml = isToday
+    ? `
+      <div
+        class="day-now-line"
+        style="top: ${getNowIndicatorTopPx(state.now, DAY_TIMELINE_HOUR_HEIGHT_PX)}px"
+        aria-hidden="true"
+      >
+        <span class="day-now-time">${escapeHtml(`${clock.time} ${clock.meridiem}`)}</span>
+        <span class="day-now-dot"></span>
+        <span class="day-now-rule"></span>
+      </div>
+    `
+    : ''
+
+  const showRelativeBadge =
+    dayHeader.eyebrow === 'Today' ||
+    dayHeader.eyebrow === 'Tomorrow' ||
+    dayHeader.eyebrow === 'Yesterday'
+
+  const html = `
+    <section class="day-view-card" aria-label="Day schedule for ${escapeHtml(dayHeader.fullDate)}">
+      <div class="day-view-header">
+        <div class="day-view-header-left">
+          <button type="button" class="day-back-btn" data-action="view-week">
+            ← Week
+          </button>
+          <div class="day-view-title-group">
+            <h2 class="day-view-title">${escapeHtml(dayHeader.fullDate)}</h2>
+            ${
+              showRelativeBadge
+                ? `<span class="day-view-badge ${isToday ? 'is-today' : ''}">${escapeHtml(dayHeader.eyebrow)}</span>`
+                : ''
+            }
+          </div>
+        </div>
+        ${
+          forecast
+            ? `<div class="day-weather-detail">
+                ${renderWeatherIconSvg(forecast.iconKind, 'day-weather-svg')}
+                <span>${escapeHtml(forecast.conditionLabel)}</span>
+                <span class="day-weather-temps">High ${forecast.highC}°C / Low ${forecast.lowC}°C</span>
+                <span class="day-weather-precip">💧 ${forecast.precipProbMax}%</span>
+              </div>`
+            : ''
+        }
+      </div>
+      ${allDayHtml}
+      <div class="day-timeline-scroll" id="day-timeline-scroll">
+        <div class="day-timeline-canvas" style="height: ${model.totalHeightPx}px">
+          ${hourRowsHtml}
+          <div class="day-timeline-events-track">
+            ${timedEventsHtml}
+          </div>
+          ${nowLineHtml}
+        </div>
+      </div>
+    </section>
+  `
+
+  return { html, autoScrollTopPx: model.autoScrollTopPx }
+}
+
+function renderMonthPickerPopover(isDark: boolean): string {
+  if (!state.monthPickerOpen) return ''
+
+  const { monthTitle, cells } = getMonthCalendarGrid(
+    state.monthPickerYear,
+    state.monthPickerMonth,
+    state.now,
+  )
+
+  const activeWeekMonday = getMondayOfWeek(state.now, state.weekOffset)
+  const activeWeekKeys = new Set(getWeekDays(activeWeekMonday).map((d) => toLocalDateKey(d)))
+  const selectedDayKey = toLocalDateKey(state.selectedDate)
+
+  const cellsHtml = cells
+    .map((cell) => {
+      const classes = ['month-picker-cell']
+      if (!cell.inCurrentMonth) classes.push('is-outside')
+      if (cell.isToday) classes.push('is-today')
+      if (cell.isDisneylandDay) classes.push('is-disney-day')
+      if (state.viewMode === 'day' && cell.dateKey === selectedDayKey) {
+        classes.push('is-selected-day')
+      } else if (state.viewMode === 'week' && activeWeekKeys.has(cell.dateKey)) {
+        classes.push('is-in-active-week')
+      }
+
+      const dayEvents = getEventsForDay(state.events, cell.date, null)
+      const uniqueDots: string[] = []
+      const seenColors = new Set<string>()
+      for (const ev of dayEvents) {
+        const ownerLabel = getOwnerDisplayName(ev)
+        const accent = getColorForOwner(ownerLabel, isDark).accent
+        if (!seenColors.has(accent)) {
+          seenColors.add(accent)
+          uniqueDots.push(accent)
+          if (uniqueDots.length >= 4) break
+        }
+      }
+
+      return `
+        <button
+          type="button"
+          class="${classes.join(' ')}"
+          data-pick-date="${cell.dateKey}"
+          aria-label="${escapeHtml(formatDayViewHeader(cell.date, state.now).fullDate)}${cell.isDisneylandDay ? ' · Disneyland Trip' : ''}"
+        >
+          <span class="month-picker-num-row">
+            <span class="month-picker-day-num">${cell.dayNumber}</span>
+            ${cell.isDisneylandDay ? '<span class="month-picker-disney-spark" aria-hidden="true">✨</span>' : ''}
+          </span>
+          <span class="month-picker-dots" aria-hidden="true">
+            ${uniqueDots.map((color) => `<span class="month-picker-dot" style="background: ${color}"></span>`).join('')}
+          </span>
+        </button>
+      `
+    })
+    .join('')
+
+  return `
+    <div class="month-picker-backdrop" data-action="close-month-picker">
+      <div class="month-picker-popover" role="dialog" aria-modal="true" aria-label="Choose date">
+        <div class="month-picker-header">
+          <button
+            type="button"
+            class="nav-arrow-btn"
+            data-action="month-prev"
+            aria-label="Previous month"
+          >
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round">
+              <polyline points="15 18 9 12 15 6"></polyline>
+            </svg>
+          </button>
+          <h3 class="month-picker-title">${escapeHtml(monthTitle)}</h3>
+          <button
+            type="button"
+            class="nav-arrow-btn"
+            data-action="month-next"
+            aria-label="Next month"
+          >
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round">
+              <polyline points="9 18 15 12 9 6"></polyline>
+            </svg>
+          </button>
+        </div>
+
+        <div class="month-picker-weekdays" aria-hidden="true">
+          ${PICKER_WEEKDAYS.map((d) => `<span class="month-picker-dow">${d}</span>`).join('')}
+        </div>
+
+        <div class="month-picker-grid">
+          ${cellsHtml}
+        </div>
+
+        <div class="month-picker-footer">
+          <span class="month-picker-legend">Tap date to open ${state.viewMode === 'day' ? 'day' : 'week'} · ✨ Disneyland</span>
+          <div class="month-picker-actions">
+            <button type="button" class="month-picker-btn is-primary" data-action="nav-today">
+              Today
+            </button>
+            <button type="button" class="month-picker-btn" data-action="close-month-picker">
+              Close
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
   `
 }
 
@@ -279,12 +773,12 @@ function renderDisneyFooter(): string {
   `
 }
 
-function renderModal(): string {
+function renderModal(isDark: boolean): string {
   const ev = state.selectedEvent
   if (!ev) return ''
 
   const ownerLabel = getOwnerDisplayName(ev)
-  const theme = getColorForOwner(ownerLabel)
+  const theme = getColorForOwner(ownerLabel, isDark)
   const whenText = formatModalEventDateTime(ev)
 
   return `
@@ -348,12 +842,34 @@ function renderColdStartError(errorMessage: string): string {
 }
 
 function render(): void {
+  const isDark = state.themeStatus.isDark
+  const prevScrollTop =
+    state.viewMode === 'day' && !state.pendingDayAutoScroll
+      ? (appRoot!.querySelector<HTMLElement>('.day-timeline-scroll')?.scrollTop ?? null)
+      : null
+
   const monday = getMondayOfWeek(state.now, state.weekOffset)
   const weekDays = getWeekDays(monday)
-  const weekEvents = getEventsForWeek(state.events, weekDays)
-  const owners = collectOwners(state.events, weekEvents)
+  const activeEvents =
+    state.viewMode === 'day'
+      ? getEventsForDay(state.events, state.selectedDate, null)
+      : getEventsForWeek(state.events, weekDays)
+  const owners = collectOwners(state.events, activeEvents, isDark)
+
   const { range, subtitle } = formatWeekRange(weekDays)
   const weekEyebrow = formatWeekOffsetLabel(state.weekOffset)
+  const dayHeader = formatDayViewHeader(state.selectedDate, state.now)
+
+  const navEyebrow =
+    state.viewMode === 'day'
+      ? `${dayHeader.eyebrow} · ${dayHeader.subtitle}`
+      : `${weekEyebrow} · ${subtitle}`
+  const navTitle = state.viewMode === 'day' ? dayHeader.title : range
+
+  const showTodayButton =
+    (state.viewMode === 'week' && state.weekOffset !== 0) ||
+    (state.viewMode === 'day' && !isSameLocalDay(state.selectedDate, state.now))
+
   const clock = formatClock(state.now)
   const syncText = computeSyncLabel()
   const isColdStartError =
@@ -361,6 +877,33 @@ function render(): void {
     state.updatedAt === null &&
     state.events.length === 0 &&
     !state.isSyncing
+
+  const currentWeather = state.weather?.current ?? null
+  const weatherPillHtml = currentWeather
+    ? `<span class="header-weather-pill" title="${escapeHtml(`${state.weather!.locationLabel} · ${currentWeather.conditionLabel}`)}">
+        ${renderWeatherIconSvg(currentWeather.iconKind, 'header-weather-svg')}
+        <span class="header-weather-temp">${currentWeather.tempC}°C</span>
+        <span class="header-weather-cond">${escapeHtml(currentWeather.conditionLabel)}</span>
+      </span>`
+    : ''
+
+  const themeActionLabel = isDark ? 'Switch to light mode' : 'Switch to dark mode'
+  const themeFullLabel = state.themeStatus.isManualOverride
+    ? `${themeActionLabel} (manual override active)`
+    : themeActionLabel
+
+  let mainContentHtml: string
+  let dayAutoScrollTopPx = 0
+
+  if (isColdStartError) {
+    mainContentHtml = renderColdStartError(state.syncError!)
+  } else if (state.viewMode === 'day') {
+    const rendered = renderDayView(isDark)
+    mainContentHtml = rendered.html
+    dayAutoScrollTopPx = rendered.autoScrollTopPx
+  } else {
+    mainContentHtml = weekDays.map((day, idx) => renderDayRow(day, idx, isDark)).join('')
+  }
 
   lastRenderedDayKey = toLocalDateKey(state.now)
 
@@ -374,6 +917,7 @@ function render(): void {
           </div>
           <div class="clock-date-row">
             <span class="clock-date">${escapeHtml(clock.dateText)}</span>
+            ${weatherPillHtml}
             <button
               type="button"
               class="sync-pill ${state.syncError ? 'is-offline' : ''} ${state.isSyncing ? 'is-syncing' : ''}"
@@ -386,34 +930,80 @@ function render(): void {
           </div>
         </div>
 
-        <nav class="week-nav" aria-label="Week Navigation">
+        <nav class="week-nav" aria-label="Calendar Navigation">
+          <button
+            type="button"
+            class="theme-toggle-btn ${state.themeStatus.isManualOverride ? 'is-manual' : ''}"
+            data-action="toggle-theme"
+            aria-label="${escapeHtml(themeFullLabel)}"
+            aria-pressed="${state.themeStatus.isManualOverride ? 'true' : 'false'}"
+            title="${escapeHtml(themeFullLabel)}"
+          >
+            ${renderThemeIconSvg(isDark)}
+            ${
+              state.themeStatus.isManualOverride
+                ? '<span class="theme-manual-badge">Manual</span><span class="theme-manual-dot" aria-hidden="true"></span>'
+                : ''
+            }
+          </button>
+
+          <div class="view-segmented" role="group" aria-label="Calendar view mode">
+            <button
+              type="button"
+              class="view-seg-btn ${state.viewMode === 'week' ? 'is-active' : ''}"
+              data-action="view-week"
+              aria-pressed="${state.viewMode === 'week' ? 'true' : 'false'}"
+            >
+              Week
+            </button>
+            <button
+              type="button"
+              class="view-seg-btn ${state.viewMode === 'day' ? 'is-active' : ''}"
+              data-action="view-day"
+              aria-pressed="${state.viewMode === 'day' ? 'true' : 'false'}"
+            >
+              Day
+            </button>
+          </div>
+
           ${
-            state.weekOffset !== 0
-              ? `<button type="button" class="today-jump-btn" data-action="week-today">
+            showTodayButton
+              ? `<button type="button" class="today-jump-btn" data-action="nav-today">
                   Today
                 </button>`
               : ''
           }
+
           <div class="week-stepper">
             <button
               type="button"
               class="nav-arrow-btn"
-              data-action="week-prev"
-              aria-label="Previous week"
+              data-action="nav-prev"
+              aria-label="${state.viewMode === 'day' ? 'Previous day' : 'Previous week'}"
             >
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round">
                 <polyline points="15 18 9 12 15 6"></polyline>
               </svg>
             </button>
-            <div class="week-title-box">
-              <span class="week-eyebrow">${escapeHtml(`${weekEyebrow} · ${subtitle}`)}</span>
-              <span class="week-range-text">${escapeHtml(range)}</span>
-            </div>
+            <button
+              type="button"
+              class="week-title-box"
+              data-action="toggle-month-picker"
+              aria-expanded="${state.monthPickerOpen ? 'true' : 'false'}"
+              aria-haspopup="dialog"
+              title="Open month calendar picker"
+            >
+              <span class="week-eyebrow">${escapeHtml(navEyebrow)}</span>
+              <span class="week-range-row">
+                <span class="week-range-text">${escapeHtml(navTitle)}</span>
+                <span class="week-title-chevron" aria-hidden="true">▾</span>
+              </span>
+            </button>
             <button
               type="button"
               class="nav-arrow-btn"
-              data-action="week-next"
-              aria-label="Next week"
+              data-action="nav-next"
+              aria-label="${state.viewMode === 'day' ? 'Next day' : 'Next week'}"
             >
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round">
                 <polyline points="9 18 15 12 9 6"></polyline>
@@ -430,10 +1020,9 @@ function render(): void {
             class="owner-pill is-all-pill ${state.ownerFilterKey === null ? 'is-active' : ''}"
             aria-pressed="${state.ownerFilterKey === null ? 'true' : 'false'}"
             data-owner-filter=""
-            style="--pill-accent: #1D1A16; --pill-bg: #1D1A16; --pill-ink: #FFFFFF"
           >
             <span>Everyone</span>
-            <span class="owner-count">${weekEvents.length}</span>
+            <span class="owner-count">${activeEvents.length}</span>
           </button>
           ${owners
             .map((owner) => {
@@ -459,21 +1048,32 @@ function render(): void {
             })
             .join('')}
         </div>
-        <span class="swipe-hint">Swipe ◀ ▶ to change week</span>
+        <span class="swipe-hint">Swipe ◀ ▶ to change ${state.viewMode === 'day' ? 'day' : 'week'}</span>
       </div>
     </header>
 
     <main class="week-stack" id="week-touch-surface">
-      ${
-        isColdStartError
-          ? renderColdStartError(state.syncError!)
-          : weekDays.map((day, idx) => renderDayRow(day, idx)).join('')
-      }
+      ${mainContentHtml}
     </main>
 
     ${renderDisneyFooter()}
-    ${renderModal()}
+    ${renderMonthPickerPopover(isDark)}
+    ${renderModal(isDark)}
   `
+
+  if (state.viewMode === 'day') {
+    const scrollEl = appRoot!.querySelector<HTMLElement>('.day-timeline-scroll')
+    if (scrollEl) {
+      if (state.pendingDayAutoScroll) {
+        scrollEl.scrollTop = dayAutoScrollTopPx
+        state.pendingDayAutoScroll = false
+      } else if (prevScrollTop !== null) {
+        scrollEl.scrollTop = prevScrollTop
+      }
+    } else if (state.pendingDayAutoScroll && !isColdStartError) {
+      state.pendingDayAutoScroll = false
+    }
+  }
 }
 
 async function refreshCalendar(): Promise<void> {
@@ -506,12 +1106,57 @@ async function refreshCalendar(): Promise<void> {
   }
 }
 
+async function refreshWeather(): Promise<void> {
+  if (isWeatherSyncing) return
+  isWeatherSyncing = true
+  try {
+    const fresh = await fetchWeatherData()
+    state.weather = fresh
+    render()
+  } catch {
+    // Keep existing cached weather silently; never block or break calendar UI
+  } finally {
+    isWeatherSyncing = false
+  }
+}
+
 // Event Delegation for Touch & Click Interactions
 appRoot.addEventListener('click', (e) => {
   const target = e.target as HTMLElement | null
   if (!target) return
 
-  // Close modal when clicking backdrop or close button
+  // Month picker date selection
+  const pickDateBtn = target.closest<HTMLElement>('[data-pick-date]')
+  if (pickDateBtn) {
+    const rawDate = pickDateBtn.dataset.pickDate
+    if (rawDate) {
+      const picked = parseEventDate(rawDate)
+      state.monthPickerOpen = false
+      if (state.viewMode === 'day') {
+        state.selectedDate = picked
+        state.weekOffset = getWeekOffsetForDate(picked, state.now)
+        state.pendingDayAutoScroll = true
+      } else {
+        state.selectedDate = picked
+        state.weekOffset = getWeekOffsetForDate(picked, state.now)
+      }
+      scheduleIdleReset()
+      render()
+    }
+    return
+  }
+
+  // Day badge tap in Week View -> open Day View for that date
+  const openDayBtn = target.closest<HTMLElement>('[data-open-day]')
+  if (openDayBtn) {
+    const rawDate = openDayBtn.dataset.openDay
+    if (rawDate) {
+      switchToDayView(parseEventDate(rawDate))
+    }
+    return
+  }
+
+  // Actions
   const actionEl = target.closest<HTMLElement>('[data-action]')
   if (actionEl) {
     const action = actionEl.dataset.action
@@ -521,26 +1166,85 @@ appRoot.addEventListener('click', (e) => {
       }
       return
     }
-    if (action === 'week-prev') {
-      state.weekOffset -= 1
+    if (action === 'close-month-picker') {
+      if (target === actionEl || !actionEl.classList.contains('month-picker-backdrop')) {
+        state.monthPickerOpen = false
+        scheduleIdleReset()
+        render()
+        appRoot!.querySelector<HTMLButtonElement>('.week-title-box')?.focus()
+      }
+      return
+    }
+    if (action === 'toggle-month-picker') {
+      if (state.monthPickerOpen) {
+        state.monthPickerOpen = false
+      } else {
+        const anchor = getActiveAnchorDate()
+        state.monthPickerYear = anchor.getFullYear()
+        state.monthPickerMonth = anchor.getMonth()
+        state.monthPickerOpen = true
+      }
       scheduleIdleReset()
       render()
       return
     }
-    if (action === 'week-next') {
-      state.weekOffset += 1
+    if (action === 'month-prev') {
+      state.monthPickerMonth -= 1
+      if (state.monthPickerMonth < 0) {
+        state.monthPickerMonth = 11
+        state.monthPickerYear -= 1
+      }
       scheduleIdleReset()
       render()
       return
     }
-    if (action === 'week-today') {
-      state.weekOffset = 0
+    if (action === 'month-next') {
+      state.monthPickerMonth += 1
+      if (state.monthPickerMonth > 11) {
+        state.monthPickerMonth = 0
+        state.monthPickerYear += 1
+      }
       scheduleIdleReset()
       render()
+      return
+    }
+    if (action === 'toggle-theme') {
+      state.themeStatus = toggleManualThemeOverride(state.now)
+      syncDocumentTheme()
+      render()
+      return
+    }
+    if (action === 'view-week') {
+      if (state.viewMode !== 'week') {
+        switchToWeekView()
+      }
+      return
+    }
+    if (action === 'view-day') {
+      if (state.viewMode !== 'day') {
+        const targetDay =
+          state.weekOffset === 0
+            ? startOfLocalDay(state.now)
+            : getMondayOfWeek(state.now, state.weekOffset)
+        switchToDayView(targetDay)
+      }
+      return
+    }
+    if (action === 'nav-prev') {
+      stepNavigation(-1)
+      return
+    }
+    if (action === 'nav-next') {
+      stepNavigation(1)
+      return
+    }
+    if (action === 'nav-today') {
+      jumpToToday()
       return
     }
     if (action === 'refresh') {
       void refreshCalendar()
+      void refreshWeather()
       return
     }
   }
@@ -559,7 +1263,7 @@ appRoot.addEventListener('click', (e) => {
     return
   }
 
-  // Event card tap -> open detail modal
+  // Event card / timeline block / all-day pill tap -> open detail modal
   const eventCard = target.closest<HTMLElement>('[data-event-id]')
   if (eventCard) {
     const id = eventCard.dataset.eventId
@@ -571,7 +1275,7 @@ appRoot.addEventListener('click', (e) => {
   }
 })
 
-// Horizontal Touch Swipe Navigation across the 7-day stack
+// Horizontal Touch Swipe Navigation (coexists cleanly with vertical Day View scrolling)
 let touchStartX = 0
 let touchStartY = 0
 let touchTracking = false
@@ -579,7 +1283,11 @@ let touchTracking = false
 appRoot.addEventListener(
   'touchstart',
   (e) => {
-    if (state.selectedEvent || e.touches.length !== 1) {
+    // Keep active Day View scrolling / browsing alive across idle timeout
+    if (isAwayFromHome()) {
+      scheduleIdleReset()
+    }
+    if (state.selectedEvent || state.monthPickerOpen || e.touches.length !== 1) {
       touchTracking = false
       return
     }
@@ -601,11 +1309,9 @@ appRoot.addEventListener(
     const dx = touch.clientX - touchStartX
     const dy = touch.clientY - touchStartY
 
-    // Require intentional horizontal swipe (>= 70px and dominant over vertical scroll)
-    if (Math.abs(dx) >= 70 && Math.abs(dx) > Math.abs(dy) * 1.5) {
-      state.weekOffset += dx < 0 ? 1 : -1
-      scheduleIdleReset()
-      render()
+    // Strict horizontal threshold avoids colliding with vertical Day View timeline scrolling
+    if (Math.abs(dx) >= 80 && Math.abs(dx) > Math.abs(dy) * 1.8) {
+      stepNavigation(dx < 0 ? 1 : -1)
     }
   },
   { passive: true },
@@ -646,28 +1352,43 @@ window.addEventListener('keydown', (e) => {
     return
   }
 
+  if (state.monthPickerOpen) {
+    if (e.key === 'Escape') {
+      state.monthPickerOpen = false
+      scheduleIdleReset()
+      render()
+      appRoot!.querySelector<HTMLButtonElement>('.week-title-box')?.focus()
+    }
+    return
+  }
+
   if (e.key === 'ArrowLeft') {
-    state.weekOffset -= 1
-    scheduleIdleReset()
-    render()
+    stepNavigation(-1)
   } else if (e.key === 'ArrowRight') {
-    state.weekOffset += 1
-    scheduleIdleReset()
-    render()
+    stepNavigation(1)
   }
 })
 
-// Live Clock & Midnight Rollover Check (targeted DOM update avoids wiping #app every minute)
+// Live Clock, Auto Night Mode, Day View Now Line & Midnight Rollover Check
 window.setInterval(() => {
   const now = new Date()
   const minuteKey = getMinuteKey(now)
   if (minuteKey !== lastMinuteKey) {
     lastMinuteKey = minuteKey
     state.now = now
-    if (toLocalDateKey(now) !== lastRenderedDayKey) {
+
+    const nextTheme = resolveThemeStatus(now)
+    const themeChanged =
+      nextTheme.mode !== state.themeStatus.mode ||
+      nextTheme.isManualOverride !== state.themeStatus.isManualOverride
+    state.themeStatus = nextTheme
+    syncDocumentTheme()
+
+    if (themeChanged || toLocalDateKey(now) !== lastRenderedDayKey) {
       render()
       return
     }
+
     const clock = formatClock(now)
     const timeEl = appRoot!.querySelector<HTMLElement>('.clock-time')
     const meridiemEl = appRoot!.querySelector<HTMLElement>('.clock-meridiem')
@@ -677,25 +1398,42 @@ window.setInterval(() => {
     if (meridiemEl) meridiemEl.textContent = clock.meridiem
     if (dateEl) dateEl.textContent = clock.dateText
     if (syncLabelEl) syncLabelEl.textContent = computeSyncLabel()
+
+    const nowLineEl = appRoot!.querySelector<HTMLElement>('.day-now-line')
+    if (nowLineEl) {
+      nowLineEl.style.top = `${getNowIndicatorTopPx(now, DAY_TIMELINE_HOUR_HEIGHT_PX)}px`
+      const nowTimeEl = nowLineEl.querySelector<HTMLElement>('.day-now-time')
+      if (nowTimeEl) nowTimeEl.textContent = `${clock.time} ${clock.meridiem}`
+    }
   }
 }, CLOCK_TICK_MS)
 
-// 15-Minute Auto-Refresh + Reconnect Recovery for Fully Kiosk Browser
+// 15-Minute Calendar Auto-Refresh + 30-Minute Weather Auto-Refresh + Reconnect Recovery
 window.setInterval(() => {
   void refreshCalendar()
 }, REFRESH_INTERVAL_MS)
 
+window.setInterval(() => {
+  void refreshWeather()
+}, WEATHER_REFRESH_INTERVAL_MS)
+
 window.addEventListener('online', () => {
   void refreshCalendar()
+  void refreshWeather()
 })
 
 document.addEventListener('visibilitychange', () => {
   if (document.visibilityState === 'visible' && Date.now() - lastFetchedAtMs > 5 * 60 * 1000) {
     state.now = new Date()
+    state.themeStatus = resolveThemeStatus(state.now)
+    syncDocumentTheme()
     void refreshCalendar()
+    void refreshWeather()
   }
 })
 
-// Initial boot: render cached schedule immediately, then fetch live data
+// Initial boot: apply theme, render cached schedule & weather immediately, then fetch live data
+syncDocumentTheme()
 render()
 void refreshCalendar()
+void refreshWeather()

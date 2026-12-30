@@ -141,4 +141,74 @@ describe('colors', () => {
     expect(summaries.map((s) => s.label)).toEqual(['Family', 'Elena', 'Maya', 'Unassigned'])
     expect(summaries.map((s) => s.weekCount)).toEqual([1, 0, 1, 1])
   })
+
+  it('returns dark-mode adapted palettes for Family, preset owners, and overflow HSL owners', () => {
+    const familyLight = getColorForOwner('Family')
+    const familyDark = getColorForOwner('Family', true)
+    expect(familyDark.id).toBe(familyLight.id)
+    expect(familyDark.accent).toBe('#F07552')
+    expect(familyDark.softBg).toMatch(/^rgba\(/)
+    expect(familyDark.softBorder).toMatch(/^rgba\(/)
+    expect(familyDark.badgeBg).toMatch(/^rgba\(/)
+    expect(familyDark.text).toBe('#FCD6C9')
+
+    const tomasDark = getColorForOwner('Tomas', true)
+    expect(tomasDark.id).toBe('ocean')
+    expect(tomasDark.accent).toBe('#60A5FA')
+    expect(tomasDark.text).toBe('#DBEAFE')
+
+    const owners = [
+      'Tomas',
+      'Elena',
+      'Maya',
+      'Lucas',
+      'Sofia',
+      'Mateo',
+      'Clara',
+      'Diego',
+      'Nora',
+      'Leo',
+      'Iris',
+      'Hugo',
+    ]
+    const lightThemes = owners.map((name) => getColorForOwner(name, false))
+    const darkThemes = owners.map((name) => getColorForOwner(name, true))
+
+    // All 12 owners share identical theme ids between light and dark modes
+    expect(darkThemes.map((t) => t.id)).toEqual(lightThemes.map((t) => t.id))
+
+    const expectedBaseAccents = new Set([
+      '#60A5FA',
+      '#34D399',
+      '#A78BFA',
+      '#FBBF24',
+      '#F472B6',
+      '#2DD4BF',
+      '#818CF8',
+      '#A3E635',
+      '#F87171',
+    ])
+    for (const theme of darkThemes.slice(0, 9)) {
+      expect(expectedBaseAccents.has(theme.accent)).toBe(true)
+      expect(theme.softBg).toMatch(/^rgba\(/)
+      expect(theme.softBorder).toMatch(/^rgba\(/)
+      expect(theme.badgeBg).toMatch(/^rgba\(/)
+    }
+
+    for (const overflowDark of darkThemes.slice(9)) {
+      expect(overflowDark.id).toMatch(/^overflow-\d+$/)
+      expect(overflowDark.accent).toMatch(/^hsl\(\d+, 78%, 62%\)$/)
+      expect(overflowDark.softBg).toMatch(/^hsla\(\d+, 70%, 50%, 0\.15\)$/)
+      expect(overflowDark.softBorder).toMatch(/^hsla\(\d+, 70%, 55%, 0\.35\)$/)
+      expect(overflowDark.badgeBg).toMatch(/^hsla\(\d+, 75%, 52%, 0\.25\)$/)
+      expect(overflowDark.text).toMatch(/^hsl\(\d+, 88%, 86%\)$/)
+    }
+
+    const darkSummaries = collectOwners(
+      [makeEvent({ id: '1', scope: 'family', owner: 'Family' })],
+      [],
+      true,
+    )
+    expect(darkSummaries[0].theme).toEqual(familyDark)
+  })
 })
